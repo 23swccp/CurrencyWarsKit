@@ -166,6 +166,11 @@ class BattleOperationTests(unittest.TestCase):
         self.reader.ready.assert_called_once_with("frame-1", self.session.preparation_reader.return_value)
         self.reader.update_receipt.assert_called_once_with(self.reader.ready.return_value)
         self.reader.start_receipt.assert_called_once_with("1-1", 80)
+        self.reader.confirm_start.assert_called_once_with()
+        self.assertLess(self.reader.method_calls.index(call.start_receipt("1-1", 80)),
+                        self.reader.method_calls.index(call.confirm_start()))
+        self.assertLess(self.reader.method_calls.index(call.confirm_start()),
+                        self.reader.method_calls.index(call.begin(self.reader.recognize.return_value)))
         self.assertLess(self.reader.method_calls.index(call.update_receipt(self.reader.ready.return_value)),
                         self.reader.method_calls.index(call.start_receipt("1-1", 80)))
 
@@ -180,6 +185,7 @@ class BattleOperationTests(unittest.TestCase):
         self.session.controller.post_click.assert_called_once_with(*START)
         self.session.controller.post_click_key.assert_not_called()
         self.session.save_image.assert_called_once_with("frame-6")
+        self.reader.confirm_start.assert_not_called()
 
     def test_final_wait_uses_remaining_budget(self):
         def recognize(image):
@@ -204,6 +210,8 @@ class BattleOperationTests(unittest.TestCase):
         self.assertEqual(result["screen"], "战斗")
         self.assertEqual(self.session.controller.post_click.call_args_list,
                          [call(*START), call(*LIMIT_CONFIRM)])
+        self.reader.confirm_start.assert_called_once_with()
+        self.assertEqual(self.now, 6)
 
     def test_persistent_warning_confirms_once_and_times_out(self):
         self.warning.return_value = True
@@ -228,6 +236,7 @@ class BattleOperationTests(unittest.TestCase):
         result = start(self.session, self.reader)
         self.assertEqual(result["screen"], "本场结算")
         self.assertEqual(result["result"], "success")
+        self.reader.confirm_start.assert_not_called()
 
     def test_unconfirmed_preparation_sends_no_input(self):
         self.reader.ready.return_value = {"result": "failed", "screen": "未知"}
@@ -336,6 +345,16 @@ class BattleFinishTests(unittest.TestCase):
         self.assertEqual(result["result"], "failed")
         self.reader.recognize.assert_called_once_with("current")
         self.session.controller.post_click.assert_not_called()
+        self.reader.confirm_end.assert_not_called()
+
+    def test_manual_continue_records_end_after_recognition(self):
+        self.reader.recognize.return_value = {"result": "success", "screen": "本场结算"}
+        with patch("screens.battle.capture", return_value="current"), \
+                patch("screens.battle.finish", return_value={"result": "success"}):
+            continue_battle(self.session, self.reader)
+        self.reader.confirm_end.assert_called_once_with()
+        self.assertLess(self.reader.method_calls.index(call.recognize("current")),
+                        self.reader.method_calls.index(call.confirm_end()))
 
 
 class BattleStateTests(unittest.TestCase):
@@ -347,6 +366,8 @@ class BattleStateTests(unittest.TestCase):
         self.reader.check_after = None
         self.reader.active_battle = None
         self.reader.latest_battle = None
+        self.reader.started_at = None
+        self.reader.ended_at = None
         self.image = np.zeros((1080, 1920, 3), dtype="uint8")
         self.reader.score = Mock(return_value=0.2)
         timer = patch("screens.battle.monotonic", side_effect=lambda: self.now)
@@ -408,6 +429,51 @@ class BattleStateTests(unittest.TestCase):
         self.assertEqual(result["result"], "uncertain")
         self.assertEqual(result["screen"], "未知")
         self.assertIn("RuntimeError: 识别详情缺失", result["message"])
+
+    def test_duration_uses_first_confirmed_times_and_resets_for_next_battle(self):
+        self.reader.start_receipt("1-1", 80)
+        self.now = 2
+        self.reader.confirm_start()
+        self.now = 32.46
+        self.reader.confirm_end()
+        self.now = 40
+        self.reader.confirm_end()
+        self.reader.settlement_receipt("first.png", "victory", 80)
+        self.assertEqual(self.reader.receipt()["duration_seconds"], 30.5)
+        self.reader.settlement_receipt("second.png", "victory", 80)
+        self.assertEqual(self.reader.receipt()["duration_seconds"], 30.5)
+        self.reader.start_receipt("1-2", 80)
+        self.reader.confirm_end()
+        self.reader.settlement_receipt("next.png", "victory", 80)
+        self.assertIsNone(self.reader.receipt()["duration_seconds"])
+
+    def test_monitor_interruption_discards_incomplete_duration(self):
+        self.reader.start_receipt("1-1", 80)
+        self.reader.confirm_start()
+        self.reader.fail(RuntimeError("截图失败"))
+        self.reader.confirm_end()
+        self.reader.settlement_receipt("manual.png", "unknown", None)
+        self.assertIsNone(self.reader.receipt()["duration_seconds"])
+
+    def test_failure_after_end_keeps_confirmed_duration(self):
+        self.reader.start_receipt("1-1", 80)
+        self.reader.confirm_start()
+        self.now = 12
+        self.reader.confirm_end()
+        self.reader.fail(RuntimeError("结算读取失败"))
+        self.reader.settlement_receipt("manual.png", "unknown", None)
+        self.assertEqual(self.reader.receipt()["duration_seconds"], 12.0)
+
+    def test_manual_settlement_after_completed_battle_does_not_reuse_time(self):
+        self.reader.start_receipt("1-1", 80)
+        self.reader.confirm_start()
+        self.now = 12
+        self.reader.confirm_end()
+        self.reader.settlement_receipt("first.png", "victory", 80)
+        self.reader.end_battle()
+        self.reader.confirm_end()
+        self.reader.settlement_receipt("manual.png", "unknown", None)
+        self.assertIsNone(self.reader.receipt()["duration_seconds"])
 
     def test_receipt_waits_for_next_preparation_and_records_net_health_change(self):
         self.reader.start_receipt("1-1", 80)
@@ -478,6 +544,8 @@ class BattleReceiptIntegrationTests(unittest.TestCase):
         reader.check_after = None
         reader.active_battle = None
         reader.latest_battle = None
+        reader.started_at = None
+        reader.ended_at = None
         session.battle = reader
         session.controller = Mock()
         session.controller.post_click.return_value.wait.return_value.succeeded = False
@@ -556,17 +624,20 @@ class MonitorTests(unittest.TestCase):
         worker.wake.assert_not_called()
 
     def test_background_recognition_reports_regions_to_enabled_overlay(self):
-        from recognition_debug import focus
+        from recognition_debug import mark_region
 
         self.session.overlay = observer = Mock()
+        self.job.get.return_value = np.zeros((1080, 1920, 3), dtype=np.uint8)
         def observe(image):
-            focus(image, (35, 0, 100, 65), "flag.png")
+            mark_region(image, (35, 0, 100, 65), "flag.png", "template")
             return {"screen": "战斗"}
         self.reader.observe.side_effect = observe
         self.assertEqual(self.monitor.tick(), 1)
-        observer.mark.assert_called_once_with("frame", (35, 0, 100, 65), "flag.png", "template")
+        observer.mark.assert_called_once()
+        frame, roi, label, kind = observer.mark.call_args.args
+        self.assertEqual((frame.width, frame.height), (1920, 1080))
+        self.assertEqual((roi, label, kind), ((35, 0, 100, 65), "flag.png", "template"))
         observer.begin.assert_called_once()
-        observer.end.assert_called_once()
 
     def test_cli_operation_skips_monitor_capture(self):
         with self.session.operation_lock:
@@ -587,13 +658,18 @@ class MonitorTests(unittest.TestCase):
             self.assertEqual(self.session.status()["status"], "busy")
             self.assertEqual(self.session.operation, "continue-battle")
             self.reader.current.return_value = {"screen": "备战"}
+            return {"result": "uncertain", "screen": "备战", "message": "战后结果待核对"}
         self.session.finish_battle = Mock(side_effect=handoff)
-        self.monitor.tick()
+        with self.assertLogs("cw", level="WARNING") as logs:
+            self.monitor.tick()
         self.monitor.tick()
         self.session.finish_battle.assert_called_once_with("frame")
         self.session.controller.post_screencap.assert_called_once()
         self.assertIsNone(self.session.operation)
         self.assertFalse(self.session.operation_lock.locked())
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("operation='continue-battle' source='background'", logs.records[0].getMessage())
+        self.assertIn("战后结果待核对", logs.records[0].getMessage())
 
     def test_changed_settlement_publishes_fresh_observation_without_input(self):
         self.reader.current.return_value = {"screen": "本场结算"}
@@ -607,10 +683,13 @@ class MonitorTests(unittest.TestCase):
     def test_capture_error_records_state_and_releases_lock(self):
         self.job.succeeded = False
         self.reader.fail.return_value = "战斗监测出错：RuntimeError: 战斗截图失败"
-        self.assertEqual(self.monitor.tick(), 2)
+        with self.assertLogs("cw", level="WARNING") as logs:
+            self.assertEqual(self.monitor.tick(), 2)
         self.assertIn("RuntimeError", self.session.error)
         self.reader.fail.assert_called_once()
         self.assertFalse(self.session.operation_lock.locked())
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("operation='battle-monitor' source='background'", logs.records[0].getMessage())
 
     def test_loop_uses_deadline_delay(self):
         self.monitor.stopped = Mock()

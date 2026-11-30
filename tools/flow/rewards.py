@@ -7,6 +7,7 @@ from threading import Event, Thread
 from game.input import ERRORS, InputUncertain
 from game.slots import REWARD_CORNERS, REWARD_START
 from recognition_debug import trace
+import service_log
 
 
 def reward_path():
@@ -131,10 +132,14 @@ class Collector:
                     result = {**session.save_image(image), "message": "后台已补领一轮", **result,
                               "action": "collect", "sweeps": 1}
                     state = "done"
+                changed = False
                 with session.condition:
                     if not self.stopped.is_set() and not session.stopping:
+                        changed = self.state != state
                         self.latest = result
                         self.state = state
+                if changed:
+                    service_log.operation("collect-background", result, hwnd=session.hwnd, source="background")
         except ERRORS as error:
             result = {**before, "result": "uncertain", "action": "collect", "needs_ai": True,
                       "message": f"后台补领出错：{type(error).__name__}: {error}"}
@@ -143,6 +148,7 @@ class Collector:
                 self.state = "stopped" if self.stopped.is_set() else "failed"
                 self.latest = result
                 session.error = result["message"]
+            service_log.operation("collect-background", result, hwnd=session.hwnd, source="background", error=error)
         finally:
             with session.condition:
                 session.operation = None

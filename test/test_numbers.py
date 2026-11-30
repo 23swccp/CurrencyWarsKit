@@ -161,10 +161,15 @@ class NumberTests(unittest.TestCase):
             nodes=[Mock(recognition=Mock(filtered_results=[Mock(text="31", box=(1638, 906, 42, 28))]))])
         image = np.zeros((1080, 1920, 3), dtype="uint8")
         observer = Mock()
-        with trace(observer):
-            self.assertEqual(reader.text(image, "gold", NUMBERS["gold"]), "31")
-        observer.mark.assert_called_once_with(image, NUMBERS["gold"], "gold", "ocr")
-        self.assertEqual(reader.tasker.post_recognition.call_args.args[1].roi, NUMBERS["gold"])
+        roi = NUMBERS["gold"]
+        with trace(observer) as operation:
+            self.assertEqual(reader.text(image, "gold", roi), "31")
+            self.assertEqual(reader.enlarged_text(image, "gold", roi), "31")
+            frame = operation.frame(image)
+            self.assertEqual([mark.args for mark in observer.mark.call_args_list], [(frame, roi, "gold", "ocr")] * 2)
+        submissions = reader.tasker.post_recognition.call_args_list
+        self.assertEqual([submit.args[1].roi for submit in submissions], [roi, (0, 0, 0, 0)])
+        self.assertIsNot(submissions[1].args[2], image)
 
     def test_slots_and_numbers_share_frame_and_unknown_values_replace_previous_values(self):
         reader = Preparation.__new__(Preparation)
@@ -203,7 +208,7 @@ class NumberTests(unittest.TestCase):
         session.preparation_reader.return_value.score.return_value = 0
         session.preparation_reader.return_value.action_button.return_value = {"next_action": None}
         session.preparation_reader.return_value.observe.return_value = {
-            "slots": {"front_1": None}, **parse_numbers(texts(experience=""))}
+            "slots": {"front_1": None}, "inventory": {}, **parse_numbers(texts(experience=""))}
         session.save_image.return_value = {"screenshot": "after.png"}
         with patch("flow.preparation_scene.layout", return_value={"result": "success", "screen": "备战", "shop": "closed"}), \
                 patch("flow.prepare.sweep") as sweep:

@@ -8,6 +8,9 @@ from game.input import ERRORS, InputUncertain, uncertain
 from game.slots import BLANK, SHOP_TOGGLE
 from screens.protagonist import ProtagonistOperation
 from screens.tea_break import SCREEN as TEA_BREAK, TeaBreak
+from screens.dreamweave import run as dance
+from screens.aha_equipment import inspect as inspect_aha
+from screens.synthesis import run as synthesize
 
 
 ATTEMPTS = 3
@@ -99,6 +102,13 @@ class PreparationFlow:
         self.collected = False
         return self.confirm(self.image), {"tea_break": result["tea_break"]}
 
+    def advance_dreamweave(self, result):
+        if result["screen"] != "梦境交织" or result["result"] != "success":
+            return result
+        self.image, result, clicked = dance(self.session, self.image)
+        self.clicked = self.clicked or clicked
+        return result
+
     def enter(self, image=None, delay=0):
         self.collected = False
         return self.resume(image, delay)
@@ -113,14 +123,37 @@ class PreparationFlow:
                 self.wait(delay)
                 image = None
             result, tea_break = self.advance_tea_break(self.confirm(image))
+            result = self.advance_dreamweave(result)
+            shop_clicked = (result["result"] == "success" and result["screen"] == "备战"
+                            and result["shop"] == "open")
             result = self.close_shop(self.open_protagonist(result))
             if result["result"] == "success" and result["screen"] == "备战" and not self.collected:
                 self.clicked = True
                 sweep(self.session.controller)
                 self.collected = True
-                result = self.open_protagonist(self.confirm(closed=True))
+                result = self.open_protagonist(self.confirm(closed=shop_clicked))
+                if not shop_clicked:
+                    result = self.close_shop(result)
+                result = self.advance_dreamweave(result)
             if result["result"] == "success" and result["screen"] == "备战":
                 result = {**result, **self.reader.observe(self.image), "needs_ai": True}
+                aha = inspect_aha(self.reader, self.image, result["inventory"])
+                self.image, inventory, synthesis, clicked = synthesize(self.session, self.image, result["inventory"])
+                self.clicked = self.clicked or clicked
+                if clicked and synthesis["result"] == "success":
+                    result = {**result, **self.reader.observe(self.image), "needs_ai": True}
+                    aha = inspect_aha(self.reader, self.image, result["inventory"])
+                if synthesis["result"] != "success":
+                    # 防：拖动后可能停在合成预览，不能把拖动前的槽位与数值当成当前画面。
+                    if clicked:
+                        result = {"result": "uncertain", "screen": "未知", "needs_ai": True,
+                                  "message": synthesis["message"]}
+                    else:
+                        result = {**result, "result": "uncertain", "needs_ai": True,
+                                  "message": synthesis["message"], "inventory": inventory}
+                result["synthesis"] = synthesis
+                if not clicked or synthesis["result"] == "success":
+                    result["aha_equipment"] = aha
         except ERRORS as error:
             if self.image is None:
                 raise

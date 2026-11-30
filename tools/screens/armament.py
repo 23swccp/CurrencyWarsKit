@@ -11,7 +11,9 @@ from maa.tasker import Tasker
 
 from game.input import ERRORS, InputUncertain, uncertain
 from game.slots import BENCH
-from recognition_debug import focus
+from maa_pipeline import run_pipeline
+from recognition import recognize
+from recognition_debug import crop
 from screens.inventory import BOTH_COLUMNS
 
 
@@ -42,17 +44,14 @@ def is_box(reader, image, slot):
 
 
 def icon(image, center):
-    roi = (center-42, 185, 84, 84)
-    focus(image, roi, "武装箱选项图标", "crop")
-    return image[185:269, center-42:center+42]
+    return crop(image, (center-42, 185, 84, 84), "武装箱选项图标")
 
 
 def source_slot(image):
     # 两段录像中选中箱均有白色横边，悬停时卡片还会上移。
-    focus(image, (382, 833, 1115, 19), "武装箱来源白框", "crop")
     selected = []
     for slot, (x, _) in BENCH.items():
-        white = image[833:852, x-49:x+50].min(axis=2) > 215
+        white = crop(image, (x-49, 833, 99, 19), "武装箱来源白框").min(axis=2) > 215
         if white.sum(axis=1).max() >= 84:
             selected.append(slot)
     return selected[0] if len(selected) == 1 else None
@@ -93,7 +92,7 @@ class Armament:
         if following:
             entry.update(next=["ArmamentPanel"], timeout=5000)
             pipeline["ArmamentPanel"] = {"recognition": following, "post_delay": 350}
-        job = self.tasker.post_task(task, pipeline).wait()
+        job = run_pipeline(self.tasker, task, pipeline)
         # 防：点击或到达识别失败时保留实际执行节点。
         if not job.succeeded:
             detail = job.get()
@@ -101,9 +100,9 @@ class Armament:
             raise InputUncertain(f"{task} 未完成，节点 {nodes}")
 
     def count(self, image):
-        focus(image, BOTH_COLUMNS, "武装箱所选装备库存数量")
         param = JTemplateMatch(template=["chosen.png"], roi=BOTH_COLUMNS, threshold=[RECEIPT_SCORE], method=5)
-        detail = self.tasker.post_recognition(JRecognitionType.TemplateMatch, param, image).wait().get()
+        detail = recognize(self.tasker, JRecognitionType.TemplateMatch, param, image,
+                           label="武装箱所选装备库存数量").wait().get()
         if detail is None or not detail.nodes or detail.nodes[0].recognition is None:
             raise RuntimeError("武装箱库存匹配未返回识别详情")
         # 防：鼠标悬停会在两列之间绘制所选装备的副本。

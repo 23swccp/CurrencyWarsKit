@@ -7,8 +7,8 @@ from maa.tasker import Tasker
 
 from game.input import ERRORS
 from game.slots import NUMBERS
+from maa_pipeline import run_pipeline
 from ocr import MODEL
-from recognition_debug import focus
 
 
 COST = 4
@@ -107,10 +107,9 @@ def buy(session, xp):
             tasker = purchase_tasker(session.controller)
 
         before = numbers
-        focus(image, LABEL, "购买经验按钮")
         pending = True
         try:
-            job = tasker.post_task(TASK, PIPELINE).wait()
+            job = run_pipeline(tasker, TASK, PIPELINE)
             if not job.succeeded:
                 detail = job.get()
                 nodes = detail.nodes if detail is not None else []

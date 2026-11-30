@@ -8,6 +8,7 @@ from maa.tasker import Tasker
 from PIL import Image
 
 from game.input import ERRORS, InputUncertain, uncertain
+from maa_pipeline import run_pipeline
 from screens.preparation import ASSETS
 
 
@@ -88,7 +89,7 @@ def tasker_for(controller):
 
 
 def run(tasker, entry, pipeline):
-    job = tasker.post_task(entry, pipeline).wait()
+    job = run_pipeline(tasker, entry, pipeline)
     detail = job.get()
     nodes = [(item.name, item.completed) for item in detail.nodes] if detail else None
     # 节点带动作才说明点击已发出，用于区分「没到结算页」和「点了但没到下一页」。
@@ -126,6 +127,9 @@ def settle(session):
     data = {}
     clicked = False
     try:
+        battle = session.battle_reader()
+        if battle.score(image, CONTINUE, STRIP) >= SCORE:
+            battle.confirm_end()
         tasker = tasker_for(session.controller)
         result = None
         for label, entry, pipeline, read in (

@@ -9,7 +9,7 @@ from PIL import Image
 from game.input import ERRORS, InputUncertain, uncertain
 from game.slots import NUMBERS, SHOP_TOGGLE
 from game.traits import roster
-from recognition_debug import focus
+from recognition_debug import crop
 from screens.card_stars import row_count
 
 
@@ -43,8 +43,7 @@ def complete(result):
 
 def read_stars(image, slot, center):
     left, top, width, height = center - 60, 65, 120, 40
-    focus(image, (left, top, width, height), f"{slot} 星级", "crop")
-    band = Image.fromarray(image[top:top+height, left:left+width])
+    band = Image.fromarray(crop(image, (left, top, width, height), f"{slot} 星级"))
     band = band.resize((width // 2, height // 2), Image.Resampling.LANCZOS)
     blue, green, red = np.asarray(band, dtype=np.int16).transpose(2, 0, 1)
     # 收紧亮核阈值，分开相邻金星的光晕。

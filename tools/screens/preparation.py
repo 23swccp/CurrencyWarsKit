@@ -13,7 +13,8 @@ from maa.resource import Resource
 from maa.tasker import Tasker
 
 from ocr import ImageController, MODEL
-from recognition_debug import focus
+from recognition import recognize
+from recognition_debug import mark_region
 from screens import armament, card_stars, tea_break
 from screens.emblems import Emblems
 from screens.inventory import Inventory
@@ -139,9 +140,8 @@ class Recognition:
             raise RuntimeError("备战识别初始化失败")
 
     def score(self, image, template, roi=(0, 0, 0, 0)):
-        focus(image, roi, template)
-        detail = self.tasker.post_recognition(JRecognitionType.TemplateMatch,
-            JTemplateMatch(template=[template], roi=roi, threshold=[0.0], method=5), image).wait().get()
+        param = JTemplateMatch(template=[template], roi=roi, threshold=[0.0], method=5)
+        detail = recognize(self.tasker, JRecognitionType.TemplateMatch, param, image).wait().get()
         # 防：模板识别任务出错。
         if detail is None or not detail.nodes or detail.nodes[0].recognition is None:
             raise RuntimeError(f"备战模板识别出错：{template}")
@@ -176,6 +176,9 @@ class Preparation(Recognition):
         for name in ("empty", "equipment", "aha"):
             with Image.open(ASSETS / "shop" / f"{name}.png") as image:
                 self.resource.override_image(f"shop_{name}.png", np.asarray(image.convert("RGB"))[:, :, ::-1].copy())
+        for name in ("title", "selected", "check", "confirm", "linked", "linked_live"):
+            with Image.open(ASSETS / "dreamweave" / f"{name}.png") as image:
+                self.resource.override_image(f"dream_{name}.png", np.asarray(image.convert("RGB"))[:, :, ::-1].copy())
         for name in (*tea_break.ROIS, "confirm"):
             with Image.open(ASSETS / "tea_break" / f"{name}.png") as image:
                 self.resource.override_image(f"tea_{name}.png", np.asarray(image.convert("RGB"))[:, :, ::-1].copy())
@@ -245,24 +248,25 @@ class Preparation(Recognition):
                     "message": "角色卡溢出，请 AI 选择并售卖角色"}
         return {}
 
-    def _ocr_lines(self, image, name, roi):
-        detail = self.tasker.post_recognition(JRecognitionType.OCR, JOCR(roi=roi), image).wait().get()
+    def _ocr_lines(self, image, name, roi, *, source=None):
+        detail = recognize(self.tasker, JRecognitionType.OCR, JOCR(roi=roi), image,
+                           label=name, source=source).wait().get()
         # 防：OCR 任务详情缺失。
         if detail is None or not detail.nodes or detail.nodes[0].recognition is None:
-            raise RuntimeError(f"备战 OCR 详情缺失：{name} {roi}")
+            original_roi = roi if source is None else source[1]
+            raise RuntimeError(f"备战 OCR 详情缺失：{name} {original_roi}")
         return sorted(detail.nodes[0].recognition.filtered_results, key=lambda item: (item.box[1], item.box[0]))
 
     def text_boxes(self, image, name, roi):
-        focus(image, roi, name, "ocr")
         return [{"text": item.text, "box": list(item.box)} for item in self._ocr_lines(image, name, roi)]
 
     def enlarged_text(self, image, name, roi):
-        focus(image, roi, name, "ocr")
         x, y, w, h = roi
         patch = Image.fromarray(image[y:y+h, x:x+w]).resize((w*2, h*2), Image.Resampling.LANCZOS)
         canvas = Image.new("RGB", (w*2 + 24, h*2 + 20), (20, 20, 20))
         canvas.paste(patch, (12, 10))
-        return "".join(item.text for item in self._ocr_lines(np.asarray(canvas), f"{name} {roi}", (0, 0, 0, 0)))
+        lines = self._ocr_lines(np.asarray(canvas), name, (0, 0, 0, 0), source=(image, roi))
+        return "".join(item.text for item in lines)
 
     def text(self, image, name, roi):
         return "".join(item["text"] for item in self.text_boxes(image, name, roi))
@@ -342,7 +346,7 @@ class Preparation(Recognition):
             return {"kind": "armament", "action": "armament-open"}
         quad = CARDS_BY_BACKSTAGE[backstage][slot]
         xs, ys = quad[::2], quad[1::2]
-        focus(image, (min(xs), min(ys), max(xs)-min(xs), max(ys)-min(ys)), f"{slot} 卡片裁剪", "crop")
+        mark_region(image, (min(xs), min(ys), max(xs)-min(xs), max(ys)-min(ys)), f"{slot} 卡片裁剪", "crop")
         card = Image.fromarray(image).transform(CARD_SIZE, Image.Transform.QUAD, quad, Image.Resampling.BICUBIC)
         identity = self.match(np.asarray(card.crop(PORTRAIT)).copy())
         return {**identity, **self.positions(identity), "stars": card_stars.read(image, card, quad, slot)}

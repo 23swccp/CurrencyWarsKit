@@ -9,7 +9,8 @@ from maa.pipeline import JOCR, JRecognitionType, JTemplateMatch
 
 from game.input import ERRORS, InputUncertain, uncertain
 from ocr import ImageController, MODEL
-from recognition_debug import focus
+from recognition import recognize
+from recognition_debug import crop
 from screens.preparation import ASSETS, Recognition, page as preparation_page
 from game.slots import BLANK, PORTRAIT
 
@@ -28,9 +29,7 @@ SIDES = ((195, 180, 435, 665), (1290, 180, 435, 665))
 
 
 def portrait(image, rect):
-    focus(image, rect, "主角头像裁剪", "crop")
-    x, y, width, height = rect
-    card = Image.fromarray(image[y:y + height, x:x + width]).resize((120, 130), Image.Resampling.BICUBIC)
+    card = Image.fromarray(crop(image, rect, "主角头像裁剪")).resize((120, 130), Image.Resampling.BICUBIC)
     return np.asarray(card.crop(PORTRAIT)).copy()
 
 
@@ -62,9 +61,8 @@ class Protagonist(Recognition):
                 self.resource.override_image(f"protagonist_{path.name}", np.asarray(image.convert("RGB"))[:, :, ::-1].copy())
 
     def find(self, image, name, roi):
-        focus(image, roi, name)
-        detail = self.tasker.post_recognition(JRecognitionType.TemplateMatch,
-            JTemplateMatch(template=[f"protagonist_{name}.png"], roi=roi, threshold=[0.0], method=5), image).wait().get()
+        param = JTemplateMatch(template=[f"protagonist_{name}.png"], roi=roi, threshold=[0.0], method=5)
+        detail = recognize(self.tasker, JRecognitionType.TemplateMatch, param, image, label=name).wait().get()
         if detail is None or not detail.nodes or detail.nodes[0].recognition is None:
             raise RuntimeError(f"主角模板识别出错：{name}")
         best = detail.nodes[0].recognition.best_result
@@ -88,8 +86,7 @@ class Protagonist(Recognition):
             if not self.resource.use_cpu() or not self.resource.post_ocr_model(MODEL).wait().succeeded:
                 raise RuntimeError(f"主角 OCR 模型加载失败：{MODEL}")
             self.ocr_ready = True
-        focus(image, roi, "主角 OCR", "ocr")
-        detail = self.tasker.post_recognition(JRecognitionType.OCR, JOCR(roi=roi), image).wait().get()
+        detail = recognize(self.tasker, JRecognitionType.OCR, JOCR(roi=roi), image, label="主角 OCR").wait().get()
         if detail is None or not detail.nodes or detail.nodes[0].recognition is None:
             raise RuntimeError(f"主角 OCR 详情缺失：{roi}")
         return [item.text for item in sorted(detail.nodes[0].recognition.filtered_results,

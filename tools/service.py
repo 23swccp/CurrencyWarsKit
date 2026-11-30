@@ -5,6 +5,7 @@ from game import input as game_input
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import msvcrt
 import os
 from pathlib import Path
@@ -15,7 +16,9 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
+from maa_log import maintain_archives
 from recognition_debug import trace
+import service_log
 
 
 RUNTIME = Path(__file__).resolve().parent / ".runtime"
@@ -108,6 +111,7 @@ class Session:
         self.battle = None
         self.battle_monitor = None
         self.overlay = None
+        self.overlay_error = None
         self.collector = None
 
     def connect(self):
@@ -138,13 +142,19 @@ class Session:
 
     def status(self):
         with self.metadata_lock:
+            overlay = self.overlay
             result = {
                 "result": "success",
                 "status": "stopping" if self.stopping else "busy" if self.operation else "idle",
                 "pid": os.getpid(), "hwnd": self.hwnd, "title": self.title,
                 "connected": self.controller is not None, "method": self.method,
                 "operation": self.operation, "error": self.error,
-                "overlay": self.overlay is not None,
+                "overlay": overlay is not None,
+                "overlay_status": overlay.status() if overlay is not None else {
+                    "state": "disabled" if self.overlay_error is None else "error",
+                    "last_event": None,
+                    "error": self.overlay_error,
+                },
                 "battle_result_available": self.battle is not None and self.battle.receipt() is not None,
             }
             if self.battle is not None:
@@ -178,11 +188,16 @@ class Session:
             except game_input.ERRORS as error:
                 with self.metadata_lock:
                     self.error = str(error)
+                outcome = "uncertain" if isinstance(error, game_input.InputUncertain) else "failed"
+                service_log.operation(name, {"result": outcome}, hwnd=self.hwnd, error=error)
                 raise
             with self.metadata_lock:
                 if self.stopping:
-                    return {"result": "failed", "reason": "stopping", "message": "服务正在停止，未发布新观察"}
-                return {"result": "success", **data}
+                    result = {"result": "failed", "reason": "stopping", "message": "服务正在停止，未发布新观察"}
+                else:
+                    result = {"result": "success", **data}
+            service_log.operation(name, result, hwnd=self.hwnd)
+            return result
         finally:
             with self.condition:
                 self.operation = None
@@ -194,13 +209,29 @@ class Session:
     def set_overlay(self, enabled):
         from overlay import Overlay
 
+        # /overlay 由 Session.run 串行执行，状态读取使用 metadata_lock。
         if enabled:
             if self.overlay is None:
-                self.overlay = Overlay(self.hwnd)
-            self.overlay.check_error()
-        elif self.overlay is not None:
-            overlay, self.overlay = self.overlay, None
-            overlay.close()
+                try:
+                    overlay = Overlay(self.hwnd)
+                except RuntimeError as error:
+                    # 防：原生显示初始化失败后没有实例可供 status 查询。
+                    with self.metadata_lock:
+                        self.overlay_error = str(error)
+                    raise
+                with self.metadata_lock:
+                    self.overlay = overlay
+                    self.overlay_error = None
+                service_log.event("overlay_enabled", hwnd=self.hwnd)
+            else:
+                self.overlay.check_error()
+        else:
+            with self.metadata_lock:
+                overlay, self.overlay = self.overlay, None
+                self.overlay_error = None
+            if overlay is not None:
+                overlay.close()
+                service_log.event("overlay_disabled", hwnd=self.hwnd)
         return {"overlay": enabled}
 
     def capture(self):
@@ -637,9 +668,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         try:
             self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
-            # CLI 退出不取消已接受的操作；结果仍可通过 status 查询。
-            print("CLI 已断开，未能发送响应", file=sys.stderr, flush=True)
+        except (BrokenPipeError, ConnectionResetError) as error:
+            # CLI 退出不取消已接受的操作，结果仍可通过 status 查询。
+            service_log.event("response_disconnected", level=logging.WARNING, error=error, route=self.path)
 
     def do_GET(self):
         self.reply({"result": "failed", "message": "仅接受 POST JSON 请求"}, 405)
@@ -763,11 +794,13 @@ def serve(args):
                     finally:
                         with session.metadata_lock:
                             session.operation = None
-                if session.stopping:
-                    write_json(ready, {"result": "failed", "message": "启动期间收到停止请求"})
-                else:
-                    write_json(ready, session.status())
-                thread.join()
+                with maintain_archives(RUNTIME / "logs"):
+                    if session.stopping:
+                        write_json(ready, {"result": "failed", "message": "启动期间收到停止请求"})
+                    else:
+                        write_json(ready, session.status())
+                        service_log.event("service_ready", hwnd=args.hwnd, method=args.method, pid=os.getpid())
+                    thread.join()
             finally:
                 if server is not None:
                     if thread is not None:
@@ -787,9 +820,11 @@ def serve(args):
                 finally:
                     session.controller = None
                     INFO.unlink(missing_ok=True)
+            service_log.event("service_stopped", hwnd=args.hwnd, pid=os.getpid())
     except ServiceBusy as error:
         write_json(ready, {"result": "busy", "message": str(error)})
     except (OSError, RuntimeError, ModuleNotFoundError) as error:
+        service_log.event("service_failed", level=logging.ERROR, error=error, hwnd=args.hwnd, method=args.method)
         write_json(ready, {"result": "failed", "message": str(error)})
 
 
@@ -798,4 +833,6 @@ if __name__ == "__main__":
     parser.add_argument("--hwnd", type=int, required=True)
     parser.add_argument("--method", choices=METHODS, required=True)
     parser.add_argument("--ready", required=True)
-    serve(parser.parse_args())
+    sys.stderr.reconfigure(encoding="utf-8")
+    with service_log.write_to(sys.stderr):
+        serve(parser.parse_args())

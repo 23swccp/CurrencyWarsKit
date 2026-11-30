@@ -16,6 +16,8 @@ from maa.pipeline import JOCR, JRecognitionType
 from maa.resource import Resource
 from maa.tasker import Tasker
 
+from recognition import recognize
+
 MODEL = Path(__file__).resolve().parent / ".runtime" / "ocr-model"
 
 
@@ -99,7 +101,7 @@ def main():
     runs = []
     for _ in range(args.repeat):
         ocr_started = perf_counter()
-        job = tasker.post_recognition(JRecognitionType.OCR, JOCR(roi=tuple(args.roi)), image).wait()
+        job = recognize(tasker, JRecognitionType.OCR, JOCR(roi=tuple(args.roi)), image).wait()
         detail = job.get()
         # 防：识别任务失败或未返回详情。
         if detail is None or not detail.nodes or detail.nodes[0].recognition is None:

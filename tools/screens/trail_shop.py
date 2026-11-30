@@ -9,6 +9,7 @@ from maa.resource import Resource
 from maa.tasker import Tasker
 
 from game.input import ERRORS, InputUncertain
+from maa_pipeline import run_pipeline
 from screens.preparation import ASSETS
 
 
@@ -122,7 +123,7 @@ class TrailShop:
             pipeline["TrailShopArrived"] = {"recognition": arrive}
 
         self.clicked = True
-        job = tasker.post_task(task, pipeline).wait()
+        job = run_pipeline(tasker, task, pipeline)
         # 防：Pipeline 未完成时保留失败节点和当前画面。
         if not job.succeeded:
             detail = job.get()

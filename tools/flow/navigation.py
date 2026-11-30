@@ -7,7 +7,8 @@ from maa.resource import Resource
 from maa.tasker import Tasker
 
 from ocr import MODEL
-from recognition_debug import focus
+from maa_pipeline import run_pipeline
+from recognition import recognize
 
 # 1920×1080 画面的点击坐标。
 START = (1590, 973)
@@ -53,8 +54,7 @@ class Navigator:
         return image
 
     def read(self, image, roi):
-        focus(image, roi, "导航 OCR", "ocr")
-        detail = self.tasker.post_recognition(JRecognitionType.OCR, JOCR(roi=roi), image).wait().get()
+        detail = recognize(self.tasker, JRecognitionType.OCR, JOCR(roi=roi), image, label="导航 OCR").wait().get()
         # 防：OCR 未返回详情，与「没有匹配文字」区分。
         if detail is None or not detail.nodes or detail.nodes[0].recognition is None:
             raise RuntimeError("导航 OCR 未返回识别详情")
@@ -253,7 +253,7 @@ class Navigator:
                 "RandomEnvironmentArrived": {"recognition": {"type": "OCR", "param": {
                     "expected": ["备战阶段"], "roi": [390, 20, 150, 75]}}},
             }
-            job = self.tasker.post_task(task, pipeline).wait()
+            job = run_pipeline(self.tasker, task, pipeline)
             image = self.capture_image()
             detail = job.get()
             nodes = [(node.name, node.completed) for node in detail.nodes] if detail else None

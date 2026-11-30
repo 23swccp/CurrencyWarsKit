@@ -6,7 +6,7 @@ from maa.pipeline import JRecognitionType, JTemplateMatch
 
 from game.equipment import ASSETS
 from game.slots import CARDS_BY_BACKSTAGE
-from recognition_debug import focus
+from recognition import recognize
 
 
 SIDE = 22
@@ -46,9 +46,8 @@ class Emblems:
             right = max(box[1] for box in occupied.values())
             bottom = next(iter(occupied.values()))[2]
             roi = (left, bottom - 15, right - left, 62)
-            focus(image, roi, "已穿戴星徽")
-            job = self.tasker.post_recognition(JRecognitionType.TemplateMatch,
-                JTemplateMatch(template=self.templates, roi=roi, threshold=[MIN_SCORE], method=5), image).wait()
+            param = JTemplateMatch(template=self.templates, roi=roi, threshold=[MIN_SCORE], method=5)
+            job = recognize(self.tasker, JRecognitionType.TemplateMatch, param, image, label="已穿戴星徽").wait()
             detail = job.get()
             # 防：星徽识别任务没有返回详情，与没找到星徽区分。
             if detail is None or not detail.nodes or detail.nodes[0].recognition is None:

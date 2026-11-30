@@ -20,12 +20,12 @@
 | `prepare`、`act tea-break-choose`、`act tea-break-commission` | [幕后茶歇](tea-break.md) | 事件分支、委托确认、金币结算和下一节点 |
 | 选择主角 | [主角与光环](protagonist.md) | 1-9、2-9 的角色拖选、两侧光环、付费刷新与完成依据 |
 | 双龙吟选择（设计） | [双龙吟](double-dragons.md) | 丹恒•饮月上阵后的单选、确认和加入结果核对 |
-| 共舞选择（设计） | [梦境交织](dreamweave.md) | 自动选中两张卡、通过左侧羁绊行核对结果 |
+| `observe`、`prepare` | [梦境交织](dreamweave.md) | 自动选中两张卡、通过左侧羁绊行核对结果 |
 | 备战羁绊（设计） | [羁绊识别](traits.md) | 同帧读取左侧名称、人数、档位与连携图标 |
-| `act start-battle`、`observe` | [战斗阶段](battle.md) | 入场确认、旗帜监测与五秒结算检查 |
+| `act start-battle`、`observe` | [战斗阶段](battle.md) | 入场、旗帜监测与结算；战斗计时和伤害识别设计 |
 | `act settle` | [整局结算](settlement.md) | 三段 Pipeline 的点击与到达判定、结算数据读取与停止条件 |
 | `buy` | [购买角色](buy.md) | 命令时序、商店展开状态、单次购买的检查与判定 |
 | `act buy-experience --xp N` | [购买经验](experience.md) | 批量购买、逐次核对扣款与经验、部分完成时的返回 |
-| 装备合成（设计） | [装备合成](equipment-synthesis.md) | 配方与产物预览、指定材料拖动、结果核验 |
+| `prepare` | [装备自动合成](equipment-synthesis.md) | 配方优先级、自动合成与结果核验 |
 
 这里只记设计及对应的实现和验证状态。

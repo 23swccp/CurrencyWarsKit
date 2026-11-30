@@ -6,7 +6,7 @@ from time import monotonic, sleep
 from maa.tasker import Tasker
 
 from game.input import ERRORS, InputUncertain
-from recognition_debug import focus
+from maa_pipeline import run_pipeline
 
 
 SCREEN = "幕后茶歇"
@@ -194,7 +194,7 @@ class TeaBreak:
                 node["next"].append(arrival)
                 pipeline[arrival] = {"recognition": gate(arrival, marks)}
         self.clicked = True
-        job = self.tasker.post_task(task, pipeline).wait()
+        job = run_pipeline(self.tasker, task, pipeline)
         self.capture()
         # 防：点击已提交或到达识别超时，保留最近帧和节点详情。
         if not job.succeeded:
@@ -261,7 +261,6 @@ class TeaBreak:
         if other is None:
             self.click("TeaSelectCommission", ("hud", "back"), (1410, ROWS[index] + 70),
                        arrivals=(("hud", "back", "confirm"),), confirm_roi=roi)
-        focus(self.image, roi, "茶歇委托确认")
         self.click("TeaConfirmCommission", ("hud", "back", "confirm"), (1760, ROWS[index] + 90),
                    arrivals=(("reward",),), confirm_roi=roi)
         self.evidence["commission"] = before["options"][index]

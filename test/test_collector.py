@@ -137,11 +137,15 @@ class CollectorTests(unittest.TestCase):
 
     def test_background_error_preserves_context_and_stops_automatic_attempts(self):
         self.sweep.side_effect = RuntimeError("移动任务失败")
-        self.collector.tick()
+        with self.assertLogs("cw", level="WARNING") as logs:
+            self.collector.tick()
         self.assertEqual(self.collector.state, "failed")
         self.assertFalse(self.collector.pending)
         self.assertEqual(self.collector.latest["screenshot"], "before.png")
         self.assertIn("RuntimeError: 移动任务失败", self.session.error)
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("operation='collect-background' source='background'", logs.records[0].getMessage())
+        self.assertIn("screenshot='before.png'", logs.records[0].getMessage())
         self.collector.tick()
         self.sweep.assert_called_once()
 

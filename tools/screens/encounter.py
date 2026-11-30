@@ -9,6 +9,7 @@ from maa.resource import Resource
 from maa.tasker import Tasker
 
 from game.input import ERRORS, InputUncertain, uncertain
+from maa_pipeline import run_pipeline
 from screens.preparation import ASSETS, Recognition
 
 TITLE = (880, 65, 170, 70)
@@ -161,7 +162,7 @@ class EncounterOperation:
                 "action": {"type": "Click", "param": {"target": [*CONFIRM, 1, 1]}}},
         }
         self.clicked = True
-        job = tasker.post_task("EncounterSelect", pipeline).wait()
+        job = run_pipeline(tasker, "EncounterSelect", pipeline)
         if not job.succeeded:
             self.image = self.capture()
             detail = job.get()

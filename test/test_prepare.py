@@ -1,12 +1,17 @@
 """备战入场、确认重试与策略恢复测试。"""
 
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, call, patch
+
+import numpy as np
+from PIL import Image
 
 from game.input import InputUncertain
 from flow.prepare import PreparationFlow
 from service import Session
 from game.slots import BLANK, SHOP_TOGGLE
+from ocr import ImageController
 
 
 def preparation(shop="closed"):
@@ -18,6 +23,47 @@ def strategy(unknown=False):
     if unknown:
         options[0]["unknown"] = True
     return {"screen": "投资策略", "options": options, "needs_ai": True}
+
+
+class ShopReplay(ImageController):
+    def __init__(self, closed):
+        super().__init__(closed)
+        self.closed = closed
+        self.clicks = []
+
+    def click(self, x, y):
+        self.clicks.append((x, y))
+        self.image = self.closed
+        return True
+
+    def touch_down(self, contact, x, y, pressure):
+        return self.click(x, y)
+
+    def touch_up(self, contact):
+        return True
+
+
+class PreparationReplayTests(unittest.TestCase):
+    def test_shop_open_after_sweep_replays_saved_supply_frames(self):
+        directory = Path(__file__).parent / "fixtures" / "prepare"
+        def frame(name):
+            with Image.open(directory / f"supply-{name}.png") as source:
+                return np.asarray(source.convert("RGB"))[:, :, ::-1].copy()
+        closed, opened = frame("closed"), frame("open")
+        session = Session(1, "framepool")
+        session.controller = ShopReplay(closed)
+        self.assertTrue(session.controller.set_screenshot_use_raw_size(True))
+        self.assertTrue(session.controller.post_connection().wait().succeeded)
+        session.save_image = Mock(return_value={"screenshot": "saved.png"})
+        self.addCleanup(lambda: session.preparation_reader().close())
+        with patch("flow.prepare.sweep", side_effect=lambda controller: setattr(controller, "image", opened)), \
+                patch("flow.prepare.sleep"), \
+                patch("flow.prepare.synthesize", side_effect=lambda session, image, inventory:
+                      (image, inventory, {"result": "success", "completed": []}, False)):
+            result = session.enter_preparation(closed)
+        self.assertEqual((result["node"], result["shop"]), ("1-6", "closed"))
+        self.assertNotIn("商店收起仍待确认", result.get("message", ""))
+        self.assertEqual(session.controller.clicks, [SHOP_TOGGLE])
 
 
 class PreparationFlowTests(unittest.TestCase):
@@ -34,7 +80,8 @@ class PreparationFlowTests(unittest.TestCase):
         self.session.supply_reader.return_value.page.return_value = False
         self.session.encounter_reader.return_value.page.return_value = False
         self.session.protagonist_reader.return_value.selection_page.return_value = False
-        self.flow.reader.observe.return_value = {"result": "success", "slots": {"front_1": None}, "gold": 31}
+        self.flow.reader.observe.return_value = {"result": "success", "slots": {"front_1": None}, "gold": 31,
+                                                 "inventory": {}}
         self.strategy = self.session.strategy_reader.return_value
         self.strategy.page.return_value = False
         self.layout = patch("flow.preparation_scene.layout", return_value=preparation()).start()
@@ -52,6 +99,16 @@ class PreparationFlowTests(unittest.TestCase):
         self.sweep.assert_called_once_with(self.session.controller)
         self.flow.reader.observe.assert_called_once_with("frame-4")
         self.assertEqual(result["gold"], 31)
+
+    def test_uncertain_synthesis_after_input_does_not_publish_old_board_data(self):
+        with patch("flow.prepare.synthesize", return_value=("preview", {},
+                   {"result": "uncertain", "message": "预览待核对", "completed": []}, True)):
+            result = self.flow.enter()
+        self.assertEqual((result["result"], result["screen"], result["screenshot"]),
+                         ("uncertain", "未知", "preview.png"))
+        self.assertNotIn("gold", result)
+        self.assertNotIn("slots", result)
+        self.assertEqual(result["synthesis"]["message"], "预览待核对")
 
     def test_three_misses_return_last_frame_after_two_blank_clicks(self):
         self.layout.return_value = None
@@ -190,13 +247,22 @@ class PreparationFlowTests(unittest.TestCase):
         self.sweep.assert_called_once()
         self.flow.reader.observe.assert_not_called()
 
-    def test_post_collection_open_layout_keeps_slots_pending(self):
-        self.layout.side_effect = [preparation(), *[preparation("open")] * 3]
+    def test_shop_opens_after_collection_is_closed_once(self):
+        self.layout.side_effect = [preparation(), preparation("open"), preparation()]
+        result = self.flow.enter()
+        self.assertEqual(result["result"], "success")
+        self.assertEqual(result["shop"], "closed")
+        self.sweep.assert_called_once()
+        self.session.controller.post_click.assert_called_once_with(*SHOP_TOGGLE)
+        self.flow.reader.observe.assert_called_once()
+
+    def test_shop_reopens_after_prior_close_is_not_clicked_again(self):
+        self.layout.side_effect = [preparation("open"), preparation(), *[preparation("open")] * 3]
         result = self.flow.enter()
         self.assertEqual(result["result"], "uncertain")
         self.assertEqual(result["shop"], "open")
         self.sweep.assert_called_once()
-        self.session.controller.post_click.assert_not_called()
+        self.session.controller.post_click.assert_called_once_with(*SHOP_TOGGLE)
         self.flow.reader.observe.assert_not_called()
 
     def test_shop_click_failure_returns_context_and_stops(self):

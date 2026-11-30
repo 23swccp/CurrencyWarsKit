@@ -10,7 +10,7 @@ from PIL import Image
 
 from game.input import ERRORS, InputUncertain, uncertain
 from game.slots import BENCH, NUMBERS
-from recognition_debug import focus
+from maa_pipeline import run_pipeline
 from screens.preparation import ASSETS
 from screens.shop import CARD_CENTERS, EMPTY_SCORE, INTERVAL, TIMEOUT, read_cards, read_refresh
 
@@ -43,11 +43,10 @@ def gold(reader, image):
     return int(text) if re.fullmatch(r"[0-9]+", text) else None
 
 
-def purchase(controller, image, slot, center):
+def purchase(controller, image, center):
     """以购前卡面为点击条件点击一次，并确认目标格售空。"""
     roi = list(region(center, FACE))
     x, y, width, height = roi
-    focus(image, tuple(roi), f"{slot} 购买卡面")
     resource = Resource()
     resource.override_image(OFFER, image[y:y+height, x:x+width].copy())
     with Image.open(ASSETS / "shop" / "empty.png") as source:
@@ -65,7 +64,7 @@ def purchase(controller, image, slot, center):
         SOLD_TASK: {"recognition": {"type": "TemplateMatch", "param": {
             "template": [SOLD], "roi": list(region(center, SOLD_AREA)), "threshold": [EMPTY_SCORE], "method": 5}}},
     }
-    job = tasker.post_task(TASK, pipeline).wait()
+    job = run_pipeline(tasker, TASK, pipeline)
     detail = job.get()
     nodes = [(node.name, node.completed) for node in detail.nodes] if detail else None
     # 卡面锁定区的识别没有通过时 Pipeline 不会点击；节点带动作才说明点击已发出。
@@ -104,7 +103,7 @@ def buy(session, slot):
         return rejected("uncertain", "备战席没有确认的空位")
     result = {**scene, "result": "uncertain", "needs_ai": True, "message": "购买结果待确认"}
     try:
-        task = purchase(session.controller, image, slot, center)
+        task = purchase(session.controller, image, center)
         evidence["pipeline"] = task
         # 防：截图与点击之间卡面变化，Pipeline 未发出点击。
         if not task["clicked"]:

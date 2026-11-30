@@ -1,0 +1,13 @@
+[
+  {"materials": ["folding_knife", "roller_skates"], "result": "firepower_storm", "name": "火力风暴潮"},
+  {"materials": ["flower_of_life", "roller_skates"], "result": "counter_spiral_dance", "name": "反螺旋舞步"},
+  {"materials": ["folding_knife", "lucky_star"], "result": "high_frequency_chainsaw", "name": "高频电锯"},
+  {"materials": ["folding_knife", "folding_knife"], "result": "star_shattering_blade", "name": "碎星斩舰刀"},
+  {"materials": ["folding_knife", "peace_pistol"], "result": "weapon_master", "name": "武器大师"},
+  {"materials": ["solar_battery", "peace_pistol"], "result": "energy_sail", "name": "蓄能帆"},
+  {"materials": ["solar_battery", "roller_skates"], "result": "starflight_boots", "name": "星航履"},
+  {"materials": ["folding_knife", "flower_of_life"], "result": "bloodshot_eyes", "name": "杀红眼"},
+  {"materials": ["solar_battery", "folding_knife"], "result": "battlefield_evolution_manual", "name": "战场进化手册"},
+  {"materials": ["solar_battery", "lucky_star"], "result": "cold_joke_engine", "name": "冷笑话引擎"},
+  {"materials": ["solar_battery", "flower_of_life"], "result": "absolute_heat", "name": "绝对热量"}
+]

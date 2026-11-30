@@ -1,6 +1,6 @@
 """投资环境：读取三张卡片，并比较卡片内的装备图标。"""
 
-from recognition_debug import focus
+from recognition_debug import crop
 
 CARDS = ((215, 380, 450, 465), (735, 380, 450, 465), (1255, 380, 450, 465))
 REVEAL_CARD = (755, 380, 410, 110)
@@ -34,7 +34,7 @@ def recognize(image, read, equipment):
         if "装备" in texts:
             # 当前样例每张卡片的装备区域只有中央一格，其他布局待样例验证。
             icon_x = (410, 930, 1450)[index - 1]
-            focus(image, (icon_x, 780, 65, 65), f"option_{index} 装备裁剪", "crop")
-            option["equipment"] = [equipment.match(image[780:845, icon_x:icon_x + 65])]
+            icon = crop(image, (icon_x, 780, 65, 65), f"option_{index} 装备裁剪")
+            option["equipment"] = [equipment.match(icon)]
         options.append(option)
     return {"screen": "投资环境", "options": options, "needs_ai": True}

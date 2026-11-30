@@ -8,7 +8,7 @@ import numpy as np
 from PIL import Image
 
 from ocr import ImageController
-from screens.buy import gold
+from screens.buy import SOLD_TASK, TASK, gold
 from screens.preparation import Preparation
 from service import ROUTES, Session
 
@@ -58,6 +58,7 @@ class BuyTests(TestCase):
 
     def test_real_before_after_through_route(self):
         session = self.session()
+        session.overlay = observer = Mock()
         result = ROUTES["/buy"](session, {"slot": "shop_3"})
         self.assertEqual(result["result"], "success", result)
         self.assertEqual(session.controller.clicks, [(1027, 200)])
@@ -68,6 +69,10 @@ class BuyTests(TestCase):
         self.assertTrue(evidence["pipeline"]["clicked"])
         self.assertFalse(result["needs_ai"])
         self.assertIn("shop_3", result["shop_empty_slots"])
+        offer, sold = [call.args for call in observer.mark.call_args_list if call.args[2] in (TASK, SOLD_TASK)]
+        self.assertEqual(offer[1:], ((927, 90, 200, 180), TASK, "template"))
+        self.assertEqual(sold[1:], ((987, 96, 80, 200), SOLD_TASK, "template"))
+        self.assertIsNot(offer[0], sold[0])
 
     def test_fifth_slot_purchase_through_route(self):
         def load(name):

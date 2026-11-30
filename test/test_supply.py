@@ -284,7 +284,7 @@ class SupplyFlowTests(unittest.TestCase):
 
     def test_supply_after_sweep_resumes_without_recollecting(self):
         self.reader.page.side_effect = [False, True, False]
-        self.session.preparation_reader.return_value.observe.return_value = {"result": "success", "slots": {}}
+        self.session.preparation_reader.return_value.observe.return_value = {"result": "success", "slots": {}, "inventory": {}}
         with patch("flow.preparation_scene.layout", return_value={"result": "success", "screen": "备战", "shop": "closed"}):
             flow = PreparationFlow(self.session)
             self.assertEqual(flow.enter("before")["screen"], "补给")

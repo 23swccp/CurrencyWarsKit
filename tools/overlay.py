@@ -2,14 +2,19 @@
 
 import ctypes
 from ctypes import wintypes
+import logging
 from threading import Event, Lock, Thread
-from time import monotonic
+
+import service_log
 
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 user32.GetClientRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
 user32.ClientToScreen.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
+user32.GetForegroundWindow.argtypes = ()
+user32.GetForegroundWindow.restype = wintypes.HWND
 user32.IsIconic.argtypes = (wintypes.HWND,)
+user32.IsWindowVisible.argtypes = (wintypes.HWND,)
 user32.SetWindowDisplayAffinity.argtypes = (wintypes.HWND, wintypes.DWORD)
 user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
 user32.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
@@ -19,6 +24,8 @@ gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
                             wintypes.WPARAM, wintypes.LPARAM)
+WINEVENTPROC = ctypes.WINFUNCTYPE(None, wintypes.HANDLE, wintypes.DWORD, wintypes.HWND,
+                                wintypes.LONG, wintypes.LONG, wintypes.DWORD, wintypes.DWORD)
 
 
 class WindowClass(ctypes.Structure):
@@ -48,6 +55,10 @@ for dll, name, result, args in (
     (user32, "SetLayeredWindowAttributes", wintypes.BOOL,
         (wintypes.HWND, wintypes.DWORD, wintypes.BYTE, wintypes.DWORD)),
     (user32, "SetTimer", ctypes.c_size_t, (wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p)),
+    (user32, "GetWindowThreadProcessId", wintypes.DWORD, (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))),
+    (user32, "SetWinEventHook", wintypes.HANDLE, (wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        WINEVENTPROC, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD)),
+    (user32, "UnhookWinEvent", wintypes.BOOL, (wintypes.HANDLE,)),
     (user32, "GetMessageW", ctypes.c_int,
         (ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT)),
     (user32, "DispatchMessageW", ctypes.c_ssize_t, (ctypes.POINTER(wintypes.MSG),)),
@@ -76,19 +87,25 @@ for dll, name, result, args in (
     function.argtypes = args
     function.restype = result
 
-COLORS = {"template": 0x70ff38, "ocr": 0xffbf56, "crop": 0xffff00}
-LINGER = 1.2
+COLORS = {"template": 0x70ff38, "ocr": 0xffbf56, "crop": 0xffff00, "color": 0x6090ff}
+EVENT_SYSTEM_FOREGROUND = 0x0003
+EVENT_SYSTEM_MINIMIZESTART = 0x0016
+EVENT_SYSTEM_MINIMIZEEND = 0x0017
+EVENT_OBJECT_DESTROY = 0x8001
+EVENT_OBJECT_SHOW = 0x8002
+EVENT_OBJECT_HIDE = 0x8003
+EVENT_OBJECT_LOCATIONCHANGE = 0x800B
 
 
 def client_bounds(hwnd):
-    # 防：最小化窗口没有可供用户查看的画面，不绘制识别框。
-    if user32.IsIconic(hwnd):
+    # 防：目标离开前台后，置顶的识别框会遮住其他应用。
+    if user32.GetForegroundWindow() != hwnd or not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
         return None
     rect, origin = wintypes.RECT(), wintypes.POINT()
     # 防：窗口定位失败。
     if not user32.GetClientRect(hwnd, ctypes.byref(rect)) or not user32.ClientToScreen(hwnd, ctypes.byref(origin)):
         raise ctypes.WinError(ctypes.get_last_error())
-    return origin.x, origin.y, rect.right, rect.bottom
+    return (origin.x, origin.y, rect.right, rect.bottom) if rect.right and rect.bottom else None
 
 
 class Overlay:
@@ -98,31 +115,67 @@ class Overlay:
         self.ready = Event()
         self.stopped = Event()
         self.error = None
+        self.started = False
         self.bounds = None
+        self.hidden = False
         self.frame = None
         self.regions = {}
-        self.expires = 0
+        self.last_event = None
         self.revision = 0
+        self.drawn_revision = None
         self.generation = 0
-        self.position_pending = False
+        self.position_pending = True
         self.thread = Thread(target=self.run, name="recognition-overlay", daemon=True)
         self.thread.start()
         self.ready.wait()
-        self.check_error()
+        with self.lock:
+            error = self.error
+            self.started = error is None
+        if error is not None:
+            raise RuntimeError(self.error_message(error)) from error
 
     def check_error(self):
         # 防：窗口初始化或绘制失败。
-        if self.error is not None:
-            raise RuntimeError(f"识别框显示出错：{type(self.error).__name__}: {self.error}") from self.error
+        with self.lock:
+            error = self.error
+        if error is not None:
+            raise RuntimeError(self.error_message(error)) from error
+
+    @staticmethod
+    def error_message(error):
+        return f"识别框显示出错：{type(error).__name__}: {error}"
+
+    def _record_error(self, phase, error):
+        with self.lock:
+            log_failure = self.started and self.error is None
+            self.error = error
+        # 初始化失败由启用命令记录，运行期间的错误由显示线程记录。
+        if log_failure:
+            service_log.event("overlay_failed", level=logging.WARNING, error=error, hwnd=self.target, phase=phase)
+
+    def _record_draw(self, revision, region_count):
+        with self.lock:
+            first_draw = self.drawn_revision is None
+            self.drawn_revision = revision
+        if first_draw:
+            service_log.event("overlay_first_draw", hwnd=self.target, regions=region_count)
+
+    def status(self):
+        with self.lock:
+            error = self.error
+            if error is not None:
+                state = "error"
+            elif self.hidden:
+                state = "hidden"
+            elif self.drawn_revision == self.revision:
+                state = "drawn"
+            else:
+                state = "waiting"
+            return {"state": state, "last_event": self.last_event,
+                    "error": self.error_message(error) if error is not None else None}
 
     def begin(self):
-        self.check_error()
         with self.lock:
-            self.bounds = None
-            self.frame = None
-            self.regions.clear()
-            self.expires = float("inf")
-            self.revision += 1
             self.generation += 1
             self.position_pending = True
 
@@ -133,28 +186,27 @@ class Overlay:
         if pending:
             bounds = client_bounds(self.target)
             with self.lock:
-                # 防：定位期间开始了新操作。
+                # 防：定位期间开始了新操作或目标窗口再次移动。
                 if generation == self.generation:
+                    if bounds != self.bounds:
+                        self.revision += 1
                     self.bounds = bounds
+                    self.hidden = bounds is None
                     self.position_pending = False
 
-    def mark(self, image, roi, label, kind):
+    def mark(self, frame, roi, label, kind):
         with self.lock:
-            if self.frame is not image:
-                self.frame = image
+            if self.frame is not frame:
+                self.frame = frame
                 self.regions.clear()
             self.regions.pop((roi, kind), None)
             self.regions[(roi, kind)] = label
+            self.last_event = {"roi": roi, "label": label, "kind": kind}
             self.revision += 1
-
-    def end(self):
-        with self.lock:
-            self.expires = monotonic() + LINGER
 
     def close(self):
         self.stopped.set()
         self.thread.join()
-        self.check_error()
 
     def run(self):
         instance = kernel32.GetModuleHandleW(None)
@@ -163,7 +215,8 @@ class Overlay:
         registered = False
         pens = {}
         brush = None
-        drawn = -1
+        hooks = []
+        paint_revision = None
         visible = False
         width, height = 1, 1
         boxes = []
@@ -196,49 +249,64 @@ class Overlay:
                     user32.DrawTextW(buffer, label, -1, ctypes.byref(label_rect), 0x120)
             gdi32.SelectObject(buffer, old_font)
             gdi32.SelectObject(buffer, old_brush)
-            gdi32.BitBlt(dc, 0, 0, width, height, buffer, 0, 0, 0x00cc0020)
+            ctypes.set_last_error(0)
+            painted = gdi32.BitBlt(dc, 0, 0, width, height, buffer, 0, 0, 0x00cc0020)
+            paint_error = ctypes.get_last_error()
             gdi32.SelectObject(buffer, old_bitmap)
             gdi32.DeleteObject(bitmap)
             gdi32.DeleteDC(buffer)
             user32.EndPaint(window, ctypes.byref(ps))
+            # 防：GDI 拷贝失败时不能报告已绘制。
+            if not painted:
+                if paint_error:
+                    raise ctypes.WinError(paint_error)
+                raise RuntimeError("BitBlt 绘制复制失败，Windows 未返回错误码")
+            if boxes:
+                self._record_draw(paint_revision, len(boxes))
 
         def update(window):
-            nonlocal drawn, visible, width, height, boxes
+            nonlocal paint_revision, visible, width, height, boxes
             if self.stopped.is_set():
                 user32.DestroyWindow(window)
                 return
             self.locate()
             with self.lock:
+                revision = self.revision
+                if revision == paint_revision:
+                    return
                 bounds = self.bounds
                 frame = self.frame
                 regions = tuple(self.regions.items())
-                revision = self.revision
-                expires = self.expires
-            expired = monotonic() >= expires
-            if not regions or bounds is None or expired:
+            if not regions or bounds is None:
+                boxes = []
                 if visible:
                     user32.ShowWindow(window, 0)
                     visible = False
-                if expired:
-                    with self.lock:
-                        if self.revision == revision:
-                            self.frame = None
-                            self.regions.clear()
-            elif revision != drawn:
-                left, top, width, height = bounds
-                # 防：显示层定位失败。
-                if not user32.SetWindowPos(window, -1, left, top, width, height, 0x10):
-                    raise ctypes.WinError(ctypes.get_last_error())
-                scale_x, scale_y = width / frame.shape[1], height / frame.shape[0]
-                boxes = []
-                for (roi, kind), label in regions:
-                    x, y, w, h = roi
-                    boxes.append((round(x*scale_x), round(y*scale_y), round((x+w)*scale_x),
-                                  round((y+h)*scale_y), kind, label))
-                user32.InvalidateRect(window, None, False)
+                paint_revision = revision
+                return
+            left, top, width, height = bounds
+            scale_x, scale_y = width / frame.width, height / frame.height
+            boxes = []
+            for (roi, kind), label in regions:
+                x, y, w, h = roi
+                boxes.append((round(x*scale_x), round(y*scale_y), round((x+w)*scale_x),
+                              round((y+h)*scale_y), kind, label))
+            paint_revision = revision
+            # 防：显示层定位或申请重绘失败。
+            if not user32.SetWindowPos(window, -1, left, top, width, height, 0x10) or not user32.InvalidateRect(
+                    window, None, False):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if not visible:
                 user32.ShowWindow(window, 4)  # SW_SHOWNOACTIVATE。
                 visible = True
-                drawn = revision
+
+        @WINEVENTPROC
+        def window_event(hook, event, window, object_id, child_id, thread, time):
+            if event == EVENT_SYSTEM_FOREGROUND or (window == self.target and object_id == 0 and child_id == 0 and
+                    event in (
+                    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, EVENT_OBJECT_DESTROY,
+                    EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE)):
+                self.begin()
 
         @WNDPROC
         def window_proc(window, message, wparam, lparam):
@@ -259,7 +327,8 @@ class Overlay:
                 return user32.DefWindowProcW(window, message, wparam, lparam)
             except (OSError, RuntimeError, ValueError, ctypes.ArgumentError) as error:
                 # 防：原生回调出错，记录异常并结束显示。
-                self.error = error
+                phase = {0x113: "position", 0x0f: "paint"}.get(message, "window_callback")
+                self._record_error(phase, error)
                 user32.DestroyWindow(window)
                 return 0
 
@@ -285,6 +354,17 @@ class Overlay:
             # 防：窗口定时器创建失败。
             if not user32.SetTimer(hwnd, 1, 33, None):
                 raise ctypes.WinError(ctypes.get_last_error())
+            process = wintypes.DWORD()
+            # 防：目标在开启显示前已关闭，或无法订阅目标窗口的定位变化。
+            if not user32.GetWindowThreadProcessId(self.target, ctypes.byref(process)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            for first, last, owner in ((EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0),
+                                       (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, process.value),
+                                       (EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, process.value)):
+                hook = user32.SetWinEventHook(first, last, None, window_event, owner, 0, 0)
+                if not hook:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                hooks.append(hook)
             self.ready.set()
             message = wintypes.MSG()
             while True:
@@ -297,8 +377,10 @@ class Overlay:
                     break
                 user32.DispatchMessageW(ctypes.byref(message))
         except (OSError, RuntimeError, ValueError, ctypes.ArgumentError) as error:
-            self.error = error
+            self._record_error("message_loop", error)
         finally:
+            for hook in hooks:
+                user32.UnhookWinEvent(hook)
             if hwnd is not None:
                 user32.DestroyWindow(hwnd)
             if registered:

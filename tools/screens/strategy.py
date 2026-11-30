@@ -9,7 +9,7 @@ from maa.pipeline import JOCR, JRecognitionType
 
 from game.input import ERRORS, InputUncertain, uncertain
 from ocr import ImageController, MODEL
-from recognition_debug import focus
+from recognition import recognize
 from screens.preparation import ASSETS, Recognition, layout as preparation_layout
 
 
@@ -40,8 +40,7 @@ class Strategy(Recognition):
         return self.score(image, "title.png", TITLE) >= 0.9
 
     def text(self, image, roi):
-        focus(image, roi, "投资策略 OCR", "ocr")
-        detail = self.tasker.post_recognition(JRecognitionType.OCR, JOCR(roi=roi), image).wait().get()
+        detail = recognize(self.tasker, JRecognitionType.OCR, JOCR(roi=roi), image, label="投资策略 OCR").wait().get()
         if detail is None or not detail.nodes or detail.nodes[0].recognition is None:
             raise RuntimeError(f"投资策略 OCR 详情缺失：{roi}")
         lines = sorted(detail.nodes[0].recognition.filtered_results,

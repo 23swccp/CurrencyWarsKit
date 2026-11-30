@@ -5,7 +5,7 @@ from math import ceil, floor
 import numpy as np
 
 from game.slots import CARD_SIZE
-from recognition_debug import focus
+from recognition_debug import mark_region
 
 
 STAR_BAND = (18, 87, 102, 126)
@@ -63,7 +63,7 @@ def row_count(mask, *, minimum=1):
 
 
 def read(image, card, quad, slot):
-    focus(image, _band_box(quad), f"{slot} 星级", "crop")
+    mark_region(image, _band_box(quad), f"{slot} 星级", "crop")
     # 备战截图使用 BGR，卡片裁正保留原通道顺序。
     blue, green, red = np.asarray(card.crop(STAR_BAND), dtype=np.int16).transpose(2, 0, 1)
     gold = (red > 232) & (green > 183) & (green - blue > 17)

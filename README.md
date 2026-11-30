@@ -74,9 +74,13 @@ tools/.runtime/ocr-model/
 .\.venv\Scripts\python.exe tools\cw.py stop
 ```
 
-命令输出 JSON。`observe` 只读当前画面；`prepare` 会进入备战流程并收集奖励，`act` 命令会向游戏发送输入。请根据当前界面和返回结果选择下一步操作。
+命令输出 JSON。`observe` 只读当前画面；`prepare` 会进入备战、收集奖励，并按 `data/synthesis_recipes.json` 的顺序自动合成已确认的装备配方。战后自动进入备战也会执行合成。`act` 命令会向游戏发送输入。合成待核对时停止并返回现场；请根据返回结果选择下一步操作。
 
 截图保存在 `tools/.runtime/screenshots/`，服务日志和连接信息位于 `tools/.runtime/service/`。**每次服务成功启动时，截图目录会清空并从 `1.png` 重新编号**；需要保留的截图请先另存。
+
+`service.log` 记录服务启停、操作结果、后台故障和识别框的开关、首次绘制与故障。普通状态查询和成功的只读观察无需写日志。操作失败或待确认时记录原因，结果带截图时也记录路径。业务代码可以直接返回失败或待确认结果，统一日志层在操作边界记录，由日志线程格式化并写入。
+
+MaaFramework 归档位于 `tools/.runtime/logs/`。服务启动时在后台清理一次，连续运行期间每隔 48 小时再清理一次。最后修改时间超过 48 小时的归档会在下一轮清理时删除。清理保留当前 `maafw.log`，结果记在 `service.log`。
 
 ## 常用命令
 
@@ -99,6 +103,19 @@ tools/.runtime/ocr-model/
 ```
 
 `navigate` 会尝试进入标准博弈、复位最高职级并开始对局；它会实际操作游戏。战斗回执只保存在当前服务会话中，识别不出的胜负或生命值会保留为未知。最后一关的整局结算使用 `act settle`，详见[战斗阶段](design/battle.md)和[整局结算](design/settlement.md)。
+
+### 查看识别区域
+
+```powershell
+.\.venv\Scripts\python.exe tools\cw.py overlay on
+.\.venv\Scripts\python.exe tools\cw.py observe
+.\.venv\Scripts\python.exe tools\cw.py status
+.\.venv\Scripts\python.exe tools\cw.py overlay off
+```
+
+识别区域画在前台的目标窗口上。切到其他窗口时隐藏，切回即可看到最近的框。屏幕截图排除显示层。最近一张有标注的画面保留到新帧产生标注或关闭显示。`status` 中的 `overlay` 表示开关，`overlay_status` 提供当前显示状态、最近区域和错误。显示失败时，游戏操作仍按自身结果返回。
+
+OCR 和模板匹配从提交参数取得搜索区域。Pipeline 只记录实际运行的节点，并使用任务配置里的固定 ROI。MaaFramework 的回调在其工作线程中发送，监听器随单次任务注册和释放。动态 ROI、非零偏移以及没有原图映射的局部图，其实际搜索范围待确认。
 
 ## 工作方式
 

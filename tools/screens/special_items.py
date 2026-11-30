@@ -6,6 +6,7 @@ from maa.pipeline import JRecognitionType, JTemplateMatch
 
 from game.input import ERRORS, InputUncertain, uncertain
 from game.slots import SLOTS_BY_BACKSTAGE
+from recognition import recognize
 from screens.preparation import backstage_size
 
 
@@ -17,8 +18,8 @@ TIMEOUT = 5
 
 
 def locate(reader, image, name, roi, threshold=0.84):
-    detail = reader.tasker.post_recognition(JRecognitionType.TemplateMatch,
-        JTemplateMatch(template=[name], roi=roi, threshold=[threshold], method=5), image).wait().get()
+    param = JTemplateMatch(template=[name], roi=roi, threshold=[threshold], method=5)
+    detail = recognize(reader.tasker, JRecognitionType.TemplateMatch, param, image).wait().get()
     # 防：MaaFramework 没有返回模板识别详情。
     if detail is None or not detail.nodes or detail.nodes[0].recognition is None:
         raise RuntimeError(f"特殊道具模板识别失败：{name}")

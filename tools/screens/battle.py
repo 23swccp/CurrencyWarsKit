@@ -11,6 +11,7 @@ from game.input import ERRORS, InputUncertain, uncertain
 from ocr import ImageController
 from recognition_debug import trace
 from screens.preparation import ASSETS, Recognition, page as preparation_page
+import service_log
 
 
 START = (1810, 750)
@@ -57,10 +58,14 @@ class Battle(Recognition):
         self.state = {"result": "uncertain", "screen": "未知", "needs_ai": True}
         self.active_battle = None
         self.latest_battle = None
+        self.started_at = None
+        self.ended_at = None
         self.check_after = None
         for name in ("intro", "flag", "continue"):
             with Image.open(ASSETS / "battle" / f"{name}.png") as image:
                 self.resource.override_image(f"{name}.png", np.asarray(image.convert("RGB"))[:, :, ::-1].copy())
+        with Image.open(ASSETS / "settlement" / "settlement_continue.png") as image:
+            self.resource.override_image("settlement_continue.png", np.asarray(image.convert("RGB"))[:, :, ::-1].copy())
 
     def ready(self, image, preparation):
         page = preparation_page(image, preparation)
@@ -79,7 +84,10 @@ class Battle(Recognition):
 
     def start_receipt(self, node, health):
         with self.state_lock:
+            self.started_at = None
+            self.ended_at = None
             self.active_battle = {"node": node, "outcome": "unknown", "health_before": health,
+                                  "duration_seconds": None,
                                   "health_after": None, "health_after_source": None, "health_change": None,
                                   "settlement_screenshot": None, "next_screen": None}
             if self.latest_battle is not None:
@@ -91,6 +99,7 @@ class Battle(Recognition):
             # 防：服务重启后从本场结算手动接管，没有出战前记录。
             if battle is None:
                 battle = {"node": None, "outcome": "unknown", "health_before": None,
+                          "duration_seconds": None,
                           "health_after": None, "health_after_source": None, "health_change": None,
                           "settlement_screenshot": None, "next_screen": None}
             # 防：继续挑战点击结果不确定，手动接管同一结算页。
@@ -101,6 +110,8 @@ class Battle(Recognition):
             self.latest_battle = {**battle, "outcome": outcome, "health_after": health,
                                   "health_after_source": "settlement" if health is not None else None,
                                   "settlement_screenshot": screenshot, "awaiting_health": health is None and not final}
+            if self.started_at is not None and self.ended_at is not None:
+                self.latest_battle["duration_seconds"] = round(self.ended_at - self.started_at, 1)
             if health is not None and battle["health_before"] is not None:
                 self.latest_battle["health_change"] = health - battle["health_before"]
             self.active_battle = self.latest_battle.copy()
@@ -108,6 +119,18 @@ class Battle(Recognition):
     def end_battle(self):
         with self.state_lock:
             self.active_battle = None
+            self.started_at = None
+            self.ended_at = None
+
+    def confirm_start(self):
+        with self.state_lock:
+            self.started_at = monotonic()
+
+    def confirm_end(self):
+        with self.state_lock:
+            # 防：继续挑战点击未确认后重复处理同一结算页，保留首次结束时间。
+            if self.ended_at is None:
+                self.ended_at = monotonic()
 
     def update_receipt(self, result):
         with self.state_lock:
@@ -183,6 +206,7 @@ class Battle(Recognition):
             result["anchors"]["continue"] = round(button, 3)
             self.check_after = now + MISSING
             if button >= MIN_SCORE:
+                self.confirm_end()
                 result.update(screen="本场结算", needs_ai=True)
                 self.check_after = None
         self.publish(result)
@@ -194,6 +218,10 @@ class Battle(Recognition):
     def fail(self, error):
         message = f"战斗监测出错：{type(error).__name__}: {error}"
         self.check_after = None
+        with self.state_lock:
+            # 防：监测中断时尚未确认结算，无法确定完整计时区间。
+            if self.ended_at is None:
+                self.started_at = None
         self.publish({"result": "uncertain", "screen": "未知", "needs_ai": True, "message": message})
         return message
 
@@ -232,8 +260,10 @@ def start(session, reader):
             image = capture(session.controller)
             result = reader.recognize(image)
             if result["result"] == "success":
+                if result["screen"] == "战斗":
+                    reader.confirm_start()
                 break
-            # 防：上阵人数未达上限时出战会先弹确认框，只点一次并重新计时。
+            # 防：上阵人数未达上限时出战会先弹确认框，只点一次并重置超时窗口。
             if not confirmed and result["screen"] == "未知" and limit_warning(image, preparation):
                 if not session.controller.post_click(*LIMIT_CONFIRM).wait().succeeded:
                     raise InputUncertain("出战人数确认点击结果待核对")
@@ -274,6 +304,7 @@ def continue_battle(session, reader):
     if result["screen"] != "本场结算":
         return {**session.save_image(image), **result, "result": "failed", "action": "continue-battle",
                 "message": "继续挑战按钮待确认"}
+    reader.confirm_end()
     return finish(session, reader, image)
 
 
@@ -295,6 +326,7 @@ class Monitor:
     def tick(self):
         if not self.session.operation_lock.acquire(blocking=False):
             return INTERVAL
+        operation_name = "battle-monitor"
         try:
             screen = self.reader.current()["screen"]
             if screen not in {"战斗", "本场结算"}:
@@ -305,14 +337,18 @@ class Monitor:
                 if screen == "本场结算":
                     self.reader.begin(result)
                 if result["screen"] == "本场结算":
+                    operation_name = "continue-battle"
                     with self.session.metadata_lock:
-                        self.session.operation = "continue-battle"
-                    self.session.finish_battle(image)
+                        self.session.operation = operation_name
+                    outcome = self.session.finish_battle(image)
+                    service_log.operation(operation_name, outcome, hwnd=self.session.hwnd, source="background")
             return self.reader.next_delay() if result["screen"] == "战斗" else INTERVAL
         except (OSError, RuntimeError, ValueError) as error:
             message = self.reader.fail(error)
             with self.session.metadata_lock:
                 self.session.error = message
+            service_log.operation(operation_name, {"result": "uncertain"}, hwnd=self.session.hwnd,
+                                  source="background", error=error)
             return INTERVAL
         finally:
             with self.session.metadata_lock:

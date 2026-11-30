@@ -1,6 +1,7 @@
 """库存框定位、固定样例与备战观察集成。"""
 
 from pathlib import Path
+from collections import Counter
 import unittest
 from unittest.mock import Mock
 
@@ -37,6 +38,29 @@ class InventoryTests(unittest.TestCase):
                           "peace_pistol", "solar_battery"])
         self.assertTrue(all(Path(item["asset"]).is_file() for item in result.values()))
         self.assertTrue(all(len(item["box"]) == 4 for item in result.values()))
+
+    def test_synthesis_saved_frames_show_consumption_and_reordering(self):
+        frames = Path(__file__).parent / "fixtures" / "synthesis"
+        inventories = []
+        for name in ("before", "after"):
+            with Image.open(frames / f"{name}.png") as source:
+                image = np.asarray(source.convert("RGB"))[:, :, ::-1].copy()
+            inventories.append(self.reader.read(image))
+        before, after = inventories
+        self.assertEqual(Counter(item["id"] for item in before.values()),
+                         Counter(folding_knife=2, flower_of_life=1, lucky_star=1, solar_battery=1))
+        self.assertEqual(Counter(item["id"] for item in after.values()),
+                         Counter(folding_knife=1, flower_of_life=1, solar_battery=1, high_frequency_chainsaw=1))
+        self.assertEqual(before["bag_r1_c1"]["id"], "folding_knife")
+        self.assertEqual(after["bag_r1_c1"]["id"], "flower_of_life")
+
+    def test_counter_spiral_live_row_uses_actual_frame_not_previous_bottom_edge(self):
+        with Image.open(FIXTURES / "counter-spiral-live.png") as source:
+            image = np.asarray(source.convert("RGB"))[:, :, ::-1].copy()
+        items = self.reader.read(image)
+        self.assertEqual([item["id"] for item in items.values()],
+                         ["folding_knife", "solar_battery", "counter_spiral_dance"])
+        self.assertEqual(items["bag_r3_c1"]["box"], [1809, 366, 73, 71])
 
     def test_earlier_layout_locates_frames_at_a_different_height(self):
         result = self.reader.read(sample("two-items"))
@@ -100,15 +124,26 @@ class InventoryTests(unittest.TestCase):
         reader.numbers.assert_called_once_with(image)
         reader.slots.assert_called_once_with(image)
         calls = observer.mark.call_args_list
-        self.assertEqual(calls[0].args[1:], (BOTH_COLUMNS, "右侧库存定位", "crop"))
-        self.assertEqual(len(calls), 7)
-        for call, (slot, item) in zip(calls[1:], result["inventory"].items()):
+        self.assertEqual([call.args[1:] for call in calls[:2]],
+                         [(AREA, "右侧库存定位", "crop"),
+                          ((BOTH_COLUMNS[0], *AREA[1:]), "右侧库存定位", "crop")])
+        self.assertEqual(len(calls), 8)
+        frame = calls[0].args[0]
+        self.assertEqual((frame.width, frame.height), (1920, 1080))
+        for call, (slot, item) in zip(calls[2:], result["inventory"].items()):
             x, y, width, height = item["box"]
-            self.assertIs(call.args[0], image)
+            self.assertIs(call.args[0], frame)
             self.assertEqual(call.args[1:], ((x+2, y+2, width-4, height-4), slot, "crop"))
 
 
 class EquipmentTests(unittest.TestCase):
+    def test_sample_does_not_erase_distinction_between_regular_and_privilege_asset(self):
+        reader = Equipment()
+        for name in ("counter_spiral_dance", "counter_spiral_dance_privilege"):
+            with self.subTest(name=name), Image.open(ASSETS / f"{name}.png") as source:
+                image = np.asarray(source.convert("RGB"))[:, :, ::-1].copy()
+                self.assertEqual(reader.match(image)["id"], name)
+
     def test_shared_matcher_recognizes_asset_and_reports_constant_or_ambiguous_icons(self):
         reader = Equipment()
         with Image.open(ASSETS / "peace_pistol.png") as source:

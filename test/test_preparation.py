@@ -181,7 +181,7 @@ class PreparationTests(unittest.TestCase):
                                  + [{"name": "云璃"}] * 3)
         observer = Mock()
 
-        with trace(observer):
+        with trace(observer) as operation:
             result = self.reader.recognize(image)
         slots = result["slots"]
 
@@ -194,7 +194,7 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual((result["plane"], result["index"], result["nodes"], result["remaining"]), (1, 1, 9, 8))
         self.assertEqual(result["node_reference"]["nodes"][0],
                          {"node": "1-1", "possible_types": ["奖励"]})
-        observer.mark.assert_any_call(image, (697, 427, 91, 40), "front_1 星级", "crop")
+        observer.mark.assert_any_call(operation.frame(image), (697, 427, 91, 40), "front_1 星级", "crop")
 
     def test_same_character_can_occupy_multiple_slots(self):
         self.reader.score = Mock(side_effect=[0.9, 0.2, 0.2] + [1] * 17 + [0])

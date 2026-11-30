@@ -17,6 +17,7 @@ import numpy as np
 from PIL import Image
 
 import service
+import service_log
 import cw
 
 
@@ -142,6 +143,17 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(data["result"], "busy")
         self.server.session.capture.assert_not_called()
+
+    def test_http_operation_failure_has_one_log_and_preserves_response(self):
+        self.server.session.capture.side_effect = RuntimeError("窗口截图失败")
+        with self.assertLogs(service_log.logger, level="ERROR") as logs:
+            code, result = self.send("/screenshot")
+        self.assertEqual(code, 200)
+        self.assertEqual(result, {"result": "failed", "message": "窗口截图失败"})
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("operation='screenshot'", logs.records[0].getMessage())
+        self.assertIn("error_type='RuntimeError'", logs.records[0].getMessage())
+        self.assertIsNotNone(logs.records[0].exc_info)
 
     def test_sell_and_shop_requests_use_the_serial_operation_boundary(self):
         session = self.server.session

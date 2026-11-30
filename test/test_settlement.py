@@ -66,6 +66,16 @@ class SettlementTests(TestCase):
         self.assertEqual(receipt["settlement_screenshot"], "saved.png")
         self.assertEqual(receipt["next_screen"], "货币战争首页")
 
+    def test_final_challenge_frame_records_duration_before_pipeline(self):
+        session = self.session(*(frame(name) for name in PAGES))
+        reader = session.battle_reader()
+        with patch("screens.battle.monotonic", side_effect=[10.0, 35.26]):
+            reader.start_receipt("3-7", 80)
+            reader.confirm_start()
+            result = ROUTES["/settle"](session, {})
+        self.assertEqual(result["result"], "success")
+        self.assertEqual(reader.receipt()["duration_seconds"], 25.3)
+
     def test_missing_settlement_page_does_not_click(self):
         blank = frame("challenge")
         blank[850:995, 700:1220] = 0

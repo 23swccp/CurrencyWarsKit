@@ -7,13 +7,16 @@ from PIL import Image
 
 
 ASSETS = Path(__file__).resolve().parents[2] / "asset" / "equipment"
+SAMPLES = ASSETS.parent / "equipment_samples"
 
 
 class Equipment:
     def __init__(self):
-        self.paths = sorted(ASSETS.glob("*.png"))
+        paths = sorted(ASSETS.glob("*.png"))
+        samples = sorted(SAMPLES.glob("*.png"))
+        self.paths = paths + [ASSETS / path.name for path in samples]
         vectors = np.stack([np.asarray(Image.open(path).convert("RGB").resize((60, 60)),
-                                       dtype=np.float32).ravel() for path in self.paths])
+                                       dtype=np.float32).ravel() for path in paths + samples])
         vectors -= vectors.mean(axis=1, keepdims=True)
         self.vectors = vectors / np.linalg.norm(vectors, axis=1, keepdims=True)
 
@@ -25,7 +28,13 @@ class Equipment:
         if norm == 0:
             return {"unknown": True, "candidates": []}
         scores = self.vectors @ (vector / norm)
-        best = np.argsort(scores)[-2:][::-1]
+        # 同名素材与实机样本各自打分，候选按装备去重。
+        best = []
+        for index in np.argsort(scores)[::-1]:
+            if all(self.paths[index] != self.paths[previous] for previous in best):
+                best.append(index)
+                if len(best) == 2:
+                    break
         candidates = [{"id": self.paths[index].stem, "score": round(float(scores[index]), 3)} for index in best]
         # 防：库外图标或相似候选分数接近。
         if scores[best[0]] < min_score or scores[best[0]] - scores[best[1]] < margin:
