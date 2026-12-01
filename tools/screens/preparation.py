@@ -257,8 +257,9 @@ class Preparation(Recognition):
             raise RuntimeError(f"备战 OCR 详情缺失：{name} {original_roi}")
         return sorted(detail.nodes[0].recognition.filtered_results, key=lambda item: (item.box[1], item.box[0]))
 
-    def text_boxes(self, image, name, roi):
-        return [{"text": item.text, "box": list(item.box)} for item in self._ocr_lines(image, name, roi)]
+    def text_boxes(self, image, name, roi, *, source=None):
+        return [{"text": item.text, "box": list(item.box)}
+                for item in self._ocr_lines(image, name, roi, source=source)]
 
     def enlarged_text(self, image, name, roi):
         x, y, w, h = roi

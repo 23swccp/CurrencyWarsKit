@@ -2,7 +2,11 @@
 import unittest
 from unittest.mock import Mock, patch
 
-from flow.observe import observe
+import numpy as np
+
+from flow.observe import annotate, observe
+from game.slots import CARDS_BY_BACKSTAGE
+from screens.shop import CARD_CENTERS
 from screens.preparation import progress
 
 
@@ -20,6 +24,7 @@ class ObserveTests(unittest.TestCase):
         for method in ('supply_reader', 'encounter_reader', 'strategy_reader'):
             getattr(self.session, method).return_value.page.return_value = False
         self.layout = patch('flow.preparation_scene.layout', return_value=None).start()
+        patch('flow.observe.annotate', side_effect=lambda image, result: image).start()
         self.addCleanup(patch.stopall)
 
     def assert_read_only(self):
@@ -40,6 +45,7 @@ class ObserveTests(unittest.TestCase):
         self.preparation.observe.assert_called_once_with(self.image)
         self.assertNotIn('shop_slots', result)
         self.assert_read_only()
+
 
     def test_open_shop_with_unrecognized_node_omits_progress(self):
         self.layout.return_value = {'result': 'success', 'screen': '备战', 'shop': 'open', 'node': None}
@@ -160,3 +166,34 @@ class ObserveTests(unittest.TestCase):
         self.assertTrue(result['needs_ai'])
         self.assertEqual(result['screenshot'], 'same.png')
         self.assert_read_only()
+
+
+class SlotAnnotationTests(unittest.TestCase):
+    def test_observe_saves_annotated_copy_after_recognition(self):
+        image = np.full((1080, 1920, 3), 255, dtype=np.uint8)
+        session = Mock()
+        session.preparation_frame.return_value = image
+        session.save_image.return_value = {'screenshot': 'same.png'}
+        result = {'screen': '备战', 'shop': 'closed', 'backstage_count': 6}
+        with patch('flow.observe.inspect', return_value=result) as inspect:
+            observed = observe(session)
+        inspect.assert_called_once_with(session, image)
+        saved = session.save_image.call_args.args[0]
+        self.assertIsNot(saved, image)
+        self.assertTrue(np.any(saved != image))
+        self.assertEqual(observed['screenshot'], 'same.png')
+
+    def test_labels_follow_both_backstage_layouts_and_shop(self):
+        image = np.full((1080, 1920, 3), 255, dtype=np.uint8)
+        image[0, 0] = [12, 34, 56]
+        for count in (6, 7):
+            result = {'screen': '备战', 'shop': 'closed', 'backstage_count': count}
+            annotated = annotate(image, result)
+            for slot, quad in CARDS_BY_BACKSTAGE[count].items():
+                self.assertTrue(np.any(annotated[quad[1]:quad[1] + 25, quad[0]:quad[0] + 85] != 255), slot)
+            np.testing.assert_array_equal(annotated[0, 0], [12, 34, 56])
+        uncertain = annotate(image, {'screen': '备战', 'shop': 'closed', 'backstage_count': None})
+        self.assertTrue(np.all(uncertain[598:731, 480:1400] == 255))
+        annotated = annotate(image, {'screen': '备战', 'shop': 'open'})
+        for center in CARD_CENTERS:
+            self.assertTrue(np.any(annotated[70:95, center - 42:center + 42] != 255))

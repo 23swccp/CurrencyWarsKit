@@ -1,15 +1,39 @@
 """根据同一张截图只读观察当前游戏界面。"""
 
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
 from flow.preparation_scene import identify, read_choice
+from game.slots import BENCH_CARDS, CARDS_BY_BACKSTAGE, FRONT_CARDS
 from screens import armament
 from screens.preparation import progress
-from screens.shop import complete as shop_complete, read_cards, read_refresh
+from screens.shop import CARD_CENTERS, complete as shop_complete, read_cards, read_refresh
+
+
+def annotate(image, result):
+    if result["screen"] != "备战":
+        return image
+    if result["shop"] == "open":
+        labels = {f"shop_{index}": (center - 42, 70) for index, center in enumerate(CARD_CENTERS, 1)}
+    else:
+        cards = {**FRONT_CARDS, **BENCH_CARDS}
+        if result["backstage_count"] in CARDS_BY_BACKSTAGE:
+            cards = CARDS_BY_BACKSTAGE[result["backstage_count"]]
+        labels = {slot: (quad[0], quad[1]) for slot, quad in cards.items()}
+    canvas = Image.fromarray(image[:, :, ::-1])
+    draw = ImageDraw.Draw(canvas)
+    font = ImageFont.load_default(size=19)
+    for label, (x, y) in labels.items():
+        bounds = draw.textbbox((x + 4, y + 2), label, font=font)
+        draw.rectangle((x, y, bounds[2] + 4, bounds[3] + 3), fill=(0, 0, 0))
+        draw.text((x + 4, y + 2), label, font=font, fill=(255, 255, 255))
+    return np.asarray(canvas)[:, :, ::-1].copy()
 
 
 def observe(session):
     image = session.preparation_frame()
     result = inspect(session, image)
-    return {**session.save_image(image), **result}
+    return {**session.save_image(annotate(image, result)), **result}
 
 
 def inspect(session, image):

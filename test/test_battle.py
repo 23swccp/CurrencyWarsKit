@@ -8,7 +8,7 @@ from unittest.mock import Mock, call, patch
 import numpy as np
 from PIL import Image
 
-from screens.battle import (Battle, CONTINUE_BUTTON, LIMIT_CONFIRM, Monitor, START, continue_battle, finish,
+from screens.battle import (Battle, CONTINUE_BUTTON, LIMIT_CONFIRM, Monitor, PROGRESS, START, continue_battle, finish,
                             limit_warning, start, settlement_details)
 from screens.preparation import Preparation
 from game.input import InputUncertain
@@ -430,6 +430,50 @@ class BattleStateTests(unittest.TestCase):
         self.assertEqual(result["screen"], "未知")
         self.assertIn("RuntimeError: 识别详情缺失", result["message"])
 
+    def test_progress_keeps_last_reading_and_resets_for_next_battle(self):
+        self.reader.start_receipt("1-7", 80)
+        preparation = Mock()
+        preparation.text_boxes.side_effect = [[{"text": "1-70%"}],
+                                              [{"text": "101%"}, {"text": "73"}],
+                                              [{"text": " 66％ "}]]
+        self.reader.sample_progress(self.image, preparation, hwnd=1)
+        self.assertEqual(self.reader.active_battle["last_progress_percent"], 0)
+        self.now = 1
+        self.reader.sample_progress(self.image, preparation, hwnd=1)
+        self.now = 2
+        self.reader.sample_progress(self.image, preparation, hwnd=1)
+        self.assertEqual(self.reader.active_battle["last_progress_percent"], 0)
+        self.now = 4
+        self.reader.sample_progress(self.image, preparation, hwnd=1)
+        self.reader.confirm_end()
+        self.now = 6
+        self.reader.sample_progress(self.image, preparation, hwnd=1)
+        self.assertEqual(preparation.text_boxes.call_count, 3)
+        self.reader.settlement_receipt("first.png", "victory", 75)
+        self.assertEqual(self.reader.receipt()["last_progress_percent"], 66)
+        self.reader.start_receipt("1-8", 75)
+        self.reader.settlement_receipt("next.png", "unknown", None)
+        self.assertIsNone(self.reader.receipt()["last_progress_percent"])
+
+    def test_progress_ocr_failure_logs_once_and_preserves_battle_monitoring(self):
+        self.reader.start_receipt("1-7", 80)
+        preparation = Mock()
+        preparation.text_boxes.side_effect = [[{"text": "13%"}], RuntimeError("OCR 详情缺失")]
+        self.reader.sample_progress(self.image, preparation, hwnd=1)
+        with self.assertLogs("cw", level="WARNING") as logs:
+            for now in (2, 4):
+                self.now = now
+                self.reader.sample_progress(self.image, preparation, hwnd=1)
+        self.assertEqual(preparation.text_boxes.call_count, 2)
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("event=battle-progress", logs.output[0])
+        self.assertIn("node='1-7'", logs.output[0])
+        self.assertIn("error_type='RuntimeError' error='OCR 详情缺失'", logs.output[0])
+        self.reader.score.side_effect = [0.2, 0.95]
+        self.assertEqual(self.observe_at(5)["screen"], "本场结算")
+        self.reader.settlement_receipt("first.png", "victory", 75)
+        self.assertEqual(self.reader.receipt()["last_progress_percent"], 13)
+
     def test_duration_uses_first_confirmed_times_and_resets_for_next_battle(self):
         self.reader.start_receipt("1-1", 80)
         self.now = 2
@@ -536,6 +580,36 @@ class BattleStateTests(unittest.TestCase):
 
 
 class BattleReceiptIntegrationTests(unittest.TestCase):
+    def test_monitor_samples_saved_progress_on_existing_capture(self):
+        session = Session(1, "framepool")
+        session.controller = Mock()
+        session.preparation = preparation = Preparation()
+        self.addCleanup(preparation.close)
+        preparation.load_ocr()
+        session.battle = reader = Battle()
+        reader.score = Mock(return_value=0.95)
+        reader.start_receipt("1-7", 80)
+        reader.begin({"screen": "战斗"})
+        session.overlay = overlay = Mock()
+        image = np.zeros((1080, 1920, 3), dtype="uint8")
+        x, y, width, height = PROGRESS
+        with Image.open(Path(__file__).parent / "fixtures" / "battle" / "progress-13.png") as source:
+            image[y:y + height, x:x + width] = np.asarray(source.convert("RGB"))[:, :, ::-1]
+        job = session.controller.post_screencap.return_value.wait.return_value
+        job.get.return_value = image
+        monitor = Monitor.__new__(Monitor)
+        monitor.session = session
+        monitor.reader = reader
+        with patch.object(session, "save_image") as save_image:
+            monitor.tick()
+        session.controller.post_screencap.assert_called_once()
+        save_image.assert_not_called()
+        overlay.mark.assert_called_once()
+        frame, roi, label, kind = overlay.mark.call_args.args
+        self.assertEqual((frame.width, frame.height, roi, label, kind), (1920, 1080, PROGRESS, "战斗进度", "ocr"))
+        reader.settlement_receipt("settlement.png", "victory", 80)
+        self.assertEqual(ROUTES["/battle-result"](session, {})["battle"]["last_progress_percent"], 13)
+
     def test_rechecking_settlement_after_uncertain_click_preserves_before(self):
         session = Session(1, "framepool")
         reader = Battle.__new__(Battle)

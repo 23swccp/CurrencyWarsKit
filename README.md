@@ -74,7 +74,7 @@ tools/.runtime/ocr-model/
 .\.venv\Scripts\python.exe tools\cw.py stop
 ```
 
-命令输出 JSON。`observe` 只读当前画面；`prepare` 会进入备战、收集奖励，并按 `data/synthesis_recipes.json` 的顺序自动合成已确认的装备配方。战后自动进入备战也会执行合成。`act` 命令会向游戏发送输入。合成待核对时停止并返回现场；请根据返回结果选择下一步操作。
+命令输出 JSON。`observe` 只读当前画面，并在备战截图上标出当前布局的槽位名；`prepare` 会进入备战、收集奖励，并按 `data/synthesis_recipes.json` 的顺序自动合成已确认的装备配方。战后自动进入备战也会执行合成。`act` 命令会向游戏发送输入。合成待核对时停止并返回现场；请根据返回结果选择下一步操作。
 
 截图保存在 `tools/.runtime/screenshots/`，服务日志和连接信息位于 `tools/.runtime/service/`。**每次服务成功启动时，截图目录会清空并从 `1.png` 重新编号**；需要保留的截图请先另存。
 
@@ -102,7 +102,7 @@ MaaFramework 归档位于 `tools/.runtime/logs/`。服务启动时在后台清�
 .\.venv\Scripts\python.exe tools\cw.py battle-result
 ```
 
-`navigate` 会尝试进入标准博弈、复位最高职级并开始对局；它会实际操作游戏。战斗回执只保存在当前服务会话中，识别不出的胜负或生命值会保留为未知。最后一关的整局结算使用 `act settle`，详见[战斗阶段](design/battle.md)和[整局结算](design/settlement.md)。
+`navigate` 会尝试进入标准博弈、复位最高职级并开始对局；它会实际操作游戏。战斗回执只保存在当前服务会话中，识别不出的胜负或生命值会保留为未知。`last_progress_percent` 是最后一次读到的顶部挑战进度，整场未读到时为 `null`。最后一关的整局结算使用 `act settle`，详见[战斗阶段](design/battle.md)和[整局结算](design/settlement.md)。
 
 ### 查看识别区域
 

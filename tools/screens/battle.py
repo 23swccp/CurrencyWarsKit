@@ -1,6 +1,7 @@
 """战斗入场确认与旗帜监测。"""
 
 import re
+from logging import WARNING
 from threading import Event, Lock, Thread
 from time import monotonic, sleep
 
@@ -17,6 +18,7 @@ import service_log
 START = (1810, 750)
 INTRO = (830, 320, 185, 80)
 FLAG = (35, 0, 100, 65)
+PROGRESS = (655, 4, 180, 40)
 CONTINUE = (740, 830, 440, 130)
 CONTINUE_BUTTON = (960, 895)
 LIMIT_WARNING = (690, 490, 540, 55)
@@ -87,9 +89,10 @@ class Battle(Recognition):
             self.started_at = None
             self.ended_at = None
             self.active_battle = {"node": node, "outcome": "unknown", "health_before": health,
-                                  "duration_seconds": None,
+                                  "duration_seconds": None, "last_progress_percent": None,
                                   "health_after": None, "health_after_source": None, "health_change": None,
                                   "settlement_screenshot": None, "next_screen": None}
+            self.next_progress_at = 0.0
             if self.latest_battle is not None:
                 self.latest_battle["awaiting_health"] = False
 
@@ -99,7 +102,7 @@ class Battle(Recognition):
             # 防：服务重启后从本场结算手动接管，没有出战前记录。
             if battle is None:
                 battle = {"node": None, "outcome": "unknown", "health_before": None,
-                          "duration_seconds": None,
+                          "duration_seconds": None, "last_progress_percent": None,
                           "health_after": None, "health_after_source": None, "health_change": None,
                           "settlement_screenshot": None, "next_screen": None}
             # 防：继续挑战点击结果不确定，手动接管同一结算页。
@@ -214,6 +217,36 @@ class Battle(Recognition):
 
     def next_delay(self):
         return max(0, min(INTERVAL, self.check_after - monotonic()))
+
+    def sample_progress(self, image, preparation, *, hwnd):
+        battle = self.active_battle
+        now = monotonic()
+        # 防：接管时没有本场记录、已确认结算或本场进度 OCR 已停用。
+        if battle is None or self.ended_at is not None or self.next_progress_at is None:
+            return
+        if now < self.next_progress_at:
+            return
+        self.next_progress_at = now + INTERVAL
+        x, y, width, height = PROGRESS
+        patch = image[y:y + height, x:x + width]
+        try:
+            boxes = preparation.text_boxes(patch, "战斗进度", (0, 0, 0, 0), source=(image, PROGRESS))
+        # 防：小区域 OCR 任务失败不应打断旗帜和结算监测。
+        except ERRORS as error:
+            self.next_progress_at = None
+            service_log.event("battle-progress", level=WARNING, error=error, hwnd=hwnd,
+                              node=battle["node"], message="战斗进度 OCR 失败，本场停止采样")
+            return
+        for box in boxes:
+            text = re.sub(r"\s+", "", box["text"])
+            # 防：OCR 可能把节点号和百分比合成一框，如 1-713%。
+            if battle["node"] is not None:
+                text = text.removeprefix(battle["node"])
+            match = re.fullmatch(r"(100|[1-9]?[0-9])[%％]", text)
+            if match:
+                with self.state_lock:
+                    battle["last_progress_percent"] = int(match[1])
+                return
 
     def fail(self, error):
         message = f"战斗监测出错：{type(error).__name__}: {error}"
@@ -336,6 +369,8 @@ class Monitor:
                 result = self.reader.observe(image) if screen == "战斗" else self.reader.recognize(image)
                 if screen == "本场结算":
                     self.reader.begin(result)
+                if result["screen"] == "战斗":
+                    self.reader.sample_progress(image, self.session.preparation, hwnd=self.session.hwnd)
                 if result["screen"] == "本场结算":
                     operation_name = "continue-battle"
                     with self.session.metadata_lock:
