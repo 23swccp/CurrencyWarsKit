@@ -77,6 +77,7 @@ class TraceTests(unittest.TestCase):
         mark_region(self.image, (1, 2, 3, 4), "操作外", "template")
         observer.mark.assert_called_once()
         observer.begin.assert_called_once()
+        observer.end.assert_called_once()
 
     def test_worker_template_matching_does_not_draw_library_coordinates(self):
         observer = Mock()
@@ -142,6 +143,25 @@ class OverlayStateTests(unittest.TestCase):
         self.overlay.mark(self.frame, (1, 2, 3, 4), "最小化", "ocr")
         self.assertIsNone(self.overlay.bounds)
         self.assertEqual(self.overlay.status()["state"], "hidden")
+
+    def test_successful_operation_clears_drawn_regions_but_keeps_last_event(self):
+        session = service.Session(1, "framepool")
+        session.overlay = self.overlay
+        image = np.zeros((1080, 1920, 3), dtype="uint8")
+        roi = (1, 2, 3, 4)
+
+        def observe():
+            mark_region(image, roi, "标题", "template")
+            self.overlay._record_draw(self.overlay.revision, 1)
+            self.assertEqual(self.overlay.status()["state"], "drawn")
+            return {"screen": "备战"}
+
+        self.assertEqual(session.run("observe", observe), {"result": "success", "screen": "备战"})
+        self.assertIsNone(self.overlay.frame)
+        self.assertEqual(self.overlay.regions, {})
+        self.assertGreater(self.overlay.revision, self.overlay.drawn_revision)
+        self.assertEqual(session.status()["overlay_status"], {"state": "hidden", "error": None,
+            "last_event": {"roi": roi, "label": "标题", "kind": "template"}})
 
     def test_window_queries_run_once_in_display_thread_not_recognition(self):
         with patch("overlay.client_bounds", return_value=(100, 200, 960, 540)) as bounds:

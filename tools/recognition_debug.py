@@ -68,13 +68,15 @@ def fixed_roi(roi, offset):
 @contextmanager
 def trace(observer):
     operation = RecognitionTrace(observer) if observer is not None else None
+    if observer is not None:
+        observer.begin()
     token = _trace.set(operation)
     try:
-        if observer is not None:
-            observer.begin()
         yield operation
     finally:
         _trace.reset(token)
+        if observer is not None:
+            observer.end()
 
 
 def mark_region(image, roi, label, kind):

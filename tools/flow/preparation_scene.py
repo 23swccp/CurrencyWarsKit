@@ -1,7 +1,7 @@
 """按同一优先级识别备战布局和选择界面。"""
 
 from game.actions import BUTTON_ACTIONS
-from screens import armament, dreamweave, tea_break, trail_shop, special_items
+from screens import armament, double_dragons, dreamweave, tea_break, trail_shop, special_items
 from screens.encounter import complete as encounter_complete
 from screens.preparation import layout
 from screens.protagonist import observation as protagonist_observation
@@ -11,6 +11,8 @@ from screens.supply import complete as supply_complete
 
 def identify(session, image):
     preparation = session.preparation_reader()
+    if double_dragons.page(preparation, image):
+        return {"result": "success", "screen": "双龙吟", "needs_ai": True}
     if dreamweave.page(preparation, image):
         return {"result": "success", "screen": "梦境交织", "needs_ai": True}
     if kind := special_items.panel(preparation, image):
@@ -45,6 +47,8 @@ def identify(session, image):
 
 def read_choice(session, image, scene):
     match scene["screen"]:
+        case "双龙吟":
+            return double_dragons.read(session.preparation_reader(), image)
         case "梦境交织":
             return dreamweave.read(session.preparation_reader(), image)
         case "特殊道具选择":

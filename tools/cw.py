@@ -56,6 +56,8 @@ def main():
     buy.add_argument("--slot", required=True, choices=[f"shop_{i}" for i in range(1, 6)])
     actions.add_parser("trail-shop-open", help="打开开拓商店并读取货架")
     actions.add_parser("trail-shop-close", help="关闭开拓商店并确认备战")
+    double_dragons = actions.add_parser("double-dragons", help="选择双龙吟羁绊并确认")
+    double_dragons.add_argument("--trait", required=True, help="候选羁绊名称")
     trail_buy = actions.add_parser("trail-shop-buy", help="购买一个开拓商品并确认扣款换货")
     trail_buy.add_argument("--slot", required=True, type=int, choices=range(1, 5))
     actions.add_parser("refresh", help="按当前免费次数或费用刷新商店一次")
@@ -170,6 +172,7 @@ def main():
                               "buy": ("slot",),
                               "buy-experience": ("xp",), "sell": ("source",), "shop-open": (), "shop-close": (),
                               "trail-shop-open": (), "trail-shop-close": (), "trail-shop-buy": ("slot",),
+                              "double-dragons": ("trait",),
                               "refresh": ()}[args.action]
                     payload = {field: getattr(args, field) for field in fields}
                     if args.action == "move":

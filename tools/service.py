@@ -549,6 +549,12 @@ def environment(session, data):
     return session.run("environment", lambda: Navigator(session).run(data["option"]))
 
 
+def double_dragons(session, data):
+    from screens.double_dragons import run
+
+    return run(session, data["trait"])
+
+
 def trail_shop(action):
     def handle(session, data):
         from screens.trail_shop import TrailShop
@@ -618,6 +624,7 @@ ROUTES = {
     "/press": lambda session, data: session.run("press", lambda: game_input.press(
         session.controller, session.capture, data["key"])),
     "/move": lambda session, data: session.run("move", lambda: session.move_character(data["from"], data["to"])),
+    "/double-dragons": lambda session, data: session.run("double-dragons", lambda: double_dragons(session, data)),
     "/buy-experience": buy_experience,
     "/sell": lambda session, data: session.run("sell", lambda: session.sell_character(data["from"])),
     "/armament-open": lambda s, d: s.run("armament-open", lambda: s.armament_action("open", d["slot"])),

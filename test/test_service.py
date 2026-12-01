@@ -133,7 +133,7 @@ class HttpTests(unittest.TestCase):
                    "protagonist-character", "protagonist-aura", "protagonist-refresh",
                    "protagonist-confirm", "sell", "shop-open", "shop-close", "refresh", "supply-refresh", "supply-choose",
                    "encounter-refresh", "encounter-choose", "armament-open", "armament-choose", "buy-experience",
-                   "trail-shop-open", "trail-shop-buy", "trail-shop-close",
+                   "trail-shop-open", "trail-shop-buy", "trail-shop-close", "double-dragons",
                    "tea-break-choose", "tea-break-commission", "special-use", "special-choose", "buy", "settle"}
         self.assertEqual({path[1:] for path in service.ROUTES} | {"stop"}, commands | actions)
 

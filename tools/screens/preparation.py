@@ -185,6 +185,11 @@ class Preparation(Recognition):
         for name in ("title", "entry", "details"):
             with Image.open(ASSETS / "trail_shop" / f"{name}.png") as image:
                 self.resource.override_image(f"trail_{name}.png", np.asarray(image.convert("RGB"))[:, :, ::-1].copy())
+        with Image.open(ASSETS / "battle" / "damage_tab.png") as image:
+            self.resource.override_image("damage_tab.png", np.asarray(image.convert("RGB"))[:, :, ::-1].copy())
+        for name in ("title", "linked"):
+            with Image.open(ASSETS / "double_dragons" / f"{name}.png") as image:
+                self.resource.override_image(f"double_dragons_{name}.png", np.asarray(image.convert("RGB"))[:, :, ::-1].copy())
         index = json.loads((ASSETS / "character" / "index.json").read_text(encoding="utf-8"))
         self.portraits = []
         for character in index["characters"]:
@@ -305,9 +310,10 @@ class Preparation(Recognition):
                 raise RuntimeError(f"备战 OCR 模型加载失败：{MODEL}")
             self.ocr_ready = True
 
-    def integer(self, image, name, roi):
+    def integer(self, image, name, roi, *, enlarged=False):
         self.load_ocr()
-        text = re.sub(r"\s+", "", self.text(image, name, roi))
+        read = self.enlarged_text if enlarged else self.text
+        text = re.sub(r"\s+", "", read(image, name, roi))
         # 防：金币或售价漏读。
         return int(text) if re.fullmatch(r"[0-9]+", text) else None
 

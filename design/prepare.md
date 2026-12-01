@@ -60,7 +60,7 @@ flowchart TD
 | 投资策略、补给、遭遇、武装箱 | [投资策略](strategy.md)、[补给](supply.md)、[遭遇](encounter.md)、[武装箱](armament.md) |
 | 开拓商店 | [开拓商店](trail-shop.md)，关店前暂停普通备战及后台补领 |
 | 幕后茶歇 | [幕后茶歇](tea-break.md)，返回分支和委托，核对结算后进入下一节点 |
-| 羁绊选择 | [梦境交织](dreamweave.md)双候选自动确认后核对同行金标；[双龙吟](double-dragons.md)仍为设计，等待 AI 指定一项并核对结果 |
+| 羁绊选择 | [梦境交织](dreamweave.md)双候选自动确认后核对同行金标；[双龙吟](double-dragons.md)等待 AI 指定一项并核对结果 |
 
 后台收尾持有操作锁，`status` 显示 busy 和等待备战，`observe` 读取当前画面。停止服务时等待当前步骤结束。
 

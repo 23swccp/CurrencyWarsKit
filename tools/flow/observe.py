@@ -5,7 +5,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from flow.preparation_scene import identify, read_choice
 from game.slots import BENCH_CARDS, CARDS_BY_BACKSTAGE, FRONT_CARDS
-from screens import armament
+from screens import armament, battle_damage
 from screens.preparation import progress
 from screens.shop import CARD_CENTERS, complete as shop_complete, read_cards, read_refresh
 
@@ -40,6 +40,8 @@ def inspect(session, image):
     scene = identify(session, image)
     if scene is None:
         result = session.battle_reader().recognize(image)
+        if result["screen"] == "战斗":
+            result["damage_ranking"] = battle_damage.read(session.preparation_reader(), image)
         if result["screen"] == "未知":
             result["needs_ai"] = True
         return result

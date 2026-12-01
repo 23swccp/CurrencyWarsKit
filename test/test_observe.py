@@ -155,8 +155,11 @@ class ObserveTests(unittest.TestCase):
 
     def test_battle_recognition_never_starts_monitor(self):
         self.session.battle_reader.return_value.recognize.return_value = {'result': 'success', 'screen': '战斗'}
-        result = observe(self.session)
+        with patch('flow.observe.battle_damage.read', return_value=[]) as damage:
+            result = observe(self.session)
         self.assertEqual(result['screen'], '战斗')
+        self.assertEqual(result['damage_ranking'], [])
+        damage.assert_called_once_with(self.preparation, self.image)
         self.session.battle_reader.return_value.recognize.assert_called_once_with(self.image)
         self.assert_read_only()
 

@@ -165,7 +165,7 @@ class Overlay:
             error = self.error
             if error is not None:
                 state = "error"
-            elif self.hidden:
+            elif self.hidden or not self.regions:
                 state = "hidden"
             elif self.drawn_revision == self.revision:
                 state = "drawn"
@@ -178,6 +178,12 @@ class Overlay:
         with self.lock:
             self.generation += 1
             self.position_pending = True
+
+    def end(self):
+        with self.lock:
+            self.frame = None
+            self.regions.clear()
+            self.revision += 1
 
     def locate(self):
         with self.lock:

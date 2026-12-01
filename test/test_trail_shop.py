@@ -78,6 +78,29 @@ class TrailShopTests(TestCase):
         self.assertEqual((closed["result"], closed["screen"]), ("success", "备战"))
         self.assertEqual(session.controller.clicks, [(536, 291), (1048, 263), (12, 12)])
 
+    def test_welt_purchase_waits_for_replacement_price(self):
+        # 用 1-2 的第一格和余额局部图回放，保留原图的高亮和动画。
+        images = []
+        for name in ("highlighted-offer", "welt-buy-animation", "welt-received"):
+            image = frame("paid")
+            image[91:401, 435:659] = frame(name)
+            images.append(image)
+        before, animation, received = images
+        session = self.session(before, animation)
+        opened = ROUTES["/trail-shop-open"](session, {})
+        self.assertEqual(opened["result"], "success", opened)
+        self.assertEqual(opened["offers"][0],
+                         {"slot": 1, "name": "瓦尔特", "price": 15, "affordable": True})
+
+        session.preparation_frame = Mock(side_effect=images)
+        bought = ROUTES["/trail-shop-buy"](session, {"slot": 1})
+        self.assertEqual(bought["result"], "success", bought)
+        self.assertEqual(bought["purchase"], {"slot": 1, "name": "瓦尔特", "price": 15,
+                                             "power_before": 20, "power_after": 5})
+        self.assertEqual(bought["offers"][0],
+                         {"slot": 1, "name": "星期日", "price": 35, "affordable": False})
+        self.assertEqual(session.controller.clicks, [(548, 263)])
+
     def test_insufficient_balance_and_preparation_do_not_send_input(self):
         session = self.session(frame("empty-wallet"))
         result = ROUTES["/trail-shop-buy"](session, {"slot": 1})

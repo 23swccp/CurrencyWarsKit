@@ -46,7 +46,8 @@ def offer(reader, image, slot, power):
     reader.load_ocr()
     name = reader.enlarged_text(image, f"开拓商品{slot}名称", name_area(x)).strip()
     name = re.sub(r"(?<=[\u4e00-\u9fff])II$", "Ⅱ", name)
-    price = reader.integer(image, f"开拓商品{slot}价格", price_area(x))
+    # 防：第一格高亮时，原尺寸 OCR 漏读瓦尔特的标价 15。
+    price = reader.integer(image, f"开拓商品{slot}价格", price_area(x), enlarged=True)
     return {"slot": slot, "name": name or None, "price": price,
             "affordable": power >= price if power is not None and price is not None else None}
 
@@ -198,7 +199,9 @@ class TrailShop:
                 return None
             after = balance(self.reader, self.image)
             new = offer(self.reader, self.image, slot, after)
-            if after == power - old["price"] and new["name"] and new["name"] != old["name"]:
+            # 防：换货动画中余额已扣，名称可能读到零散字符，标价仍不可读。
+            if (after == power - old["price"] and new["name"] and new["name"] != old["name"]
+                    and new["price"] is not None):
                 result = catalog(self.reader, self.image, after, checked=new)
                 return {**result, "result": "success", "purchase": {**evidence, "power_after": after},
                         "message": "已确认扣款和原格换货"}
