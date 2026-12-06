@@ -132,6 +132,18 @@ class Armament:
             # 防：面板动画中选项或来源白框未读全。
             if before["result"] != "success" or slot is None:
                 return {**session.save_image(image), **before, "result": "uncertain", "message": "选项或箱子来源待确认"}
+            if action == "priority":
+                options = before["options"]
+                selected = next(((index, item_id) for item_id in value for index, item in enumerate(options, 1)
+                                 if item["equipment"].get("id") == item_id), None)
+                # 防：有未知图标时不能排除更高优先级或确认未命中。
+                if any("id" not in item["equipment"] for item in options) and (selected is None or selected[1] != value[0]):
+                    return {**session.save_image(image), **before, "result": "uncertain", "reason": "equipment_unknown",
+                            "message": "武装箱装备图标待确认"}
+                if selected is None:
+                    return {**session.save_image(image), **before, "result": "failed", "reason": "no_match",
+                            "message": "武装箱未出现配置的装备"}
+                value = selected[0]
             x = CENTERS[value-1]
             # 同一图标从卡面缩到库存尺寸，去掉边框与左下角叠字。
             small = np.asarray(Image.fromarray(icon(image, x)).resize((69, 69), Image.Resampling.BILINEAR))

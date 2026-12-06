@@ -42,6 +42,21 @@ def main():
                        default="framepool", help="截图方式；默认 framepool，不自动切换")
     commands.add_parser("screenshot", help="截图到 .runtime/screenshots，返回编号后的文件路径")
     commands.add_parser("navigate", help="进入标准博弈，复位最高职级并开始对局")
+    from game.nodes import ROUTES
+    reroll = commands.add_parser("reroll", help="按开局条件重开，推进到指定备战页")
+    reroll.add_argument("--until-node", dest="node", required=True,
+                        choices=[f"{p}-{i}" for p, route in ROUTES.items() for i in range(1, len(route)+1)])
+    reroll.add_argument("--username", required=True, help="游戏内开拓者名称")
+    reroll.add_argument("--affix", default="", help="SRA 首领词条表达式，如 !熄火")
+    reroll.add_argument("--environment", default="", help="SRA 投资环境表达式")
+    reroll.add_argument("--strategy", default="template", help="SRA 阵容攻略名")
+    reroll.add_argument("--min-hp", dest="minimum", type=int, default=0)
+    reroll.add_argument("--attempts", type=int, default=1, help="最多尝试局数")
+    opening = commands.add_parser("opening-check", help="离线校验节点式开局方案，可用样本演练")
+    opening.add_argument("plan", help="方案 JSON 文件")
+    opening.add_argument("--sample", help="词条识别样本 JSON 文件")
+    opening_read = commands.add_parser("opening-read", help="离线读取首领截图中的奇遇伙伴")
+    opening_read.add_argument("image", help="1920×1080 首领信息截图")
     commands.add_parser("observe", help="只读识别当前界面并返回局势")
     commands.add_parser("prepare", help="进入备战流程，收奖励并返回观察")
     commands.add_parser("rewards", help="读取最近一次后台补领结果")
@@ -75,6 +90,8 @@ def main():
     box.add_argument("--slot", required=True, choices=[f"bench_{i}" for i in range(1, 10)])
     reward = actions.add_parser("armament-choose", help="领取指定武装箱装备并核对到账")
     reward.add_argument("--option", required=True, type=int, choices=range(1, 5))
+    priority = actions.add_parser("armament-priority", help="按装备 ID 的顺序选择武装箱选项")
+    priority.add_argument("--equipment", nargs="+", required=True, help="装备 ID，按优先级从高到低排列")
     special = actions.add_parser("special-use", help="对角色使用特殊道具")
     special.add_argument("--item", choices=("privilege", "luck"), required=True)
     special.add_argument("--target", choices=[f"{area}_{i}" for area, count in (("front", 4), ("back", 7)) for i in range(1, count + 1)], required=True)
@@ -120,10 +137,41 @@ def main():
     # 防：出售槽位重复，批量时会在同一格重复拖动。
     if args.command == "act" and args.action == "sell" and len(set(args.source)) != len(args.source):
         sell.error("出售槽位不能重复")
+    if args.command == "reroll" and (args.attempts < 1 or args.minimum < 0 or not args.username.strip()):
+        reroll.error("尝试局数须为正整数，最低生命值须非负，开拓者名称不能为空")
     if args.command == "version":
         data = {"result": "success", "version": VERSION}
     elif args.command == "echo":
         data = {"result": "success", "text": args.text}
+    elif args.command == "opening-read":
+        from screens.boss_info import read_file
+        try:
+            data = read_file(args.image)
+        # 防：图片无法读取或 OCR 初始化、识别失败时返回失败原因。
+        except (OSError, ValueError, RuntimeError) as error:
+            data = {"result": "failed", "message": f"{type(error).__name__}: {error}"}
+    elif args.command == "opening-check":
+        from flow.opening_rules import catalog, evaluate, read_json, validate
+        # 防：命令行传入的方案与样本可能无法读取或格式无效。
+        stage = args.plan
+        try:
+            names = {entry["name"] for entry in catalog()}
+            plan = read_json(args.plan)
+            if args.sample is None:
+                validate(plan, names)
+                data = {"result": "success", "name": plan["name"]}
+            else:
+                stage = args.sample
+                sample = read_json(args.sample)
+                stage = f"方案 {args.plan}，样本 {args.sample}"
+                data = evaluate(plan, sample, names)
+        except (OSError, ValueError) as error:
+            data = {"result": "failed", "message": f"{type(error).__name__}: {error}"}
+        if data["result"] != "success":
+            if data["result"] == "uncertain":
+                stage = data["path"][-1]["node"]
+            # 防：外部方案的节点 ID 或字段含换行、终端控制字符时破坏诊断行。
+            print(f"opening-check stage={stage!r} message={data['message']!r}", file=sys.stderr)
     else:
         try:
             if sys.platform != "win32":
@@ -157,6 +205,9 @@ def main():
                     raise RuntimeError("服务未启动；请先运行 start --hwnd 窗口句柄")
                 if args.command == "overlay":
                     data = service.request("overlay", data={"enabled": args.state == "on"})
+                elif args.command == "reroll":
+                    data = service.request("reroll", data={key: value for key, value in vars(args).items()
+                                                           if key != "command"})
                 elif args.command == "act":
                     fields = {"click": ("x", "y"), "drag": ("from_x", "from_y", "to_x", "to_y", "duration"),
                               "press": ("key",), "move": ("source", "target"), "environment": ("option",),
@@ -168,6 +219,7 @@ def main():
                               "protagonist-confirm": (), "protagonist-character": ("slot",),
                               "protagonist-aura": ("option",), "protagonist-refresh": ("option",),
                               "armament-open": ("slot",), "armament-choose": ("option",),
+                              "armament-priority": ("equipment",),
                               "special-use": ("item", "target"), "special-choose": ("option",),
                               "buy": ("slot",),
                               "buy-experience": ("xp",), "sell": ("source",), "shop-open": (), "shop-close": (),

@@ -1,0 +1,324 @@
+[
+  {
+    "name": "火药味",
+    "image": "01.png",
+    "detail_image": "01-detail.png"
+  },
+  {
+    "name": "特权阶级",
+    "image": "02.png",
+    "detail_image": "02-detail.png"
+  },
+  {
+    "name": "深井角斗场",
+    "image": "03.png",
+    "detail_image": "03-detail.png"
+  },
+  {
+    "name": "经济过热",
+    "image": "04.png",
+    "detail_image": "04-detail.png"
+  },
+  {
+    "name": "过剩经费",
+    "image": "05.png",
+    "detail_image": "05-detail.png"
+  },
+  {
+    "name": "人才引进",
+    "image": "06.png",
+    "detail_image": "06-detail.png"
+  },
+  {
+    "name": "彩虹时代",
+    "image": "07.png",
+    "detail_image": "07-detail.png"
+  },
+  {
+    "name": "蓝海",
+    "image": "08.png",
+    "detail_image": "08-detail.png"
+  },
+  {
+    "name": "轮岗",
+    "image": "09.png",
+    "detail_image": "09-detail.png"
+  },
+  {
+    "name": "三星佩佩",
+    "image": "10.png",
+    "detail_image": "10-detail.png"
+  },
+  {
+    "name": "战争边疆",
+    "image": "11.png",
+    "detail_image": "11-detail.png"
+  },
+  {
+    "name": "劳务派遣合同",
+    "image": "12.png",
+    "detail_image": "12-detail.png"
+  },
+  {
+    "name": "经济严重过热",
+    "image": "13.png",
+    "detail_image": "13-detail.png"
+  },
+  {
+    "name": "长线利好",
+    "image": "14.png",
+    "detail_image": "14-detail.png"
+  },
+  {
+    "name": "联席决策",
+    "image": "15.png",
+    "detail_image": "15-detail.png"
+  },
+  {
+    "name": "头彩",
+    "image": "16.png",
+    "detail_image": "16-detail.png"
+  },
+  {
+    "name": "尾彩",
+    "image": "17.png",
+    "detail_image": "17-detail.png"
+  },
+  {
+    "name": "红钻贵族",
+    "image": "18.png",
+    "detail_image": "18-detail.png"
+  },
+  {
+    "name": "命运礼物",
+    "image": "19.png",
+    "detail_image": "19-detail.png"
+  },
+  {
+    "name": "银·金·彩",
+    "image": "20.png",
+    "detail_image": "20-detail.png"
+  },
+  {
+    "name": "战力提升",
+    "image": "21.png",
+    "detail_image": "21-detail.png"
+  },
+  {
+    "name": "成功经验",
+    "image": "22.png",
+    "detail_image": "22-detail.png"
+  },
+  {
+    "name": "敌后破坏",
+    "image": "23.png",
+    "detail_image": "23-detail.png"
+  },
+  {
+    "name": "策略大师",
+    "image": "24.png",
+    "detail_image": "24-detail.png"
+  },
+  {
+    "name": "刷刷刷",
+    "image": "25.png",
+    "detail_image": "25-detail.png"
+  },
+  {
+    "name": "仙舟舰队邀请",
+    "image": "26.png",
+    "detail_image": "26-detail.png"
+  },
+  {
+    "name": "幻月游戏邀请",
+    "image": "27.png",
+    "detail_image": "27-detail.png"
+  },
+  {
+    "name": "持续伤害邀请",
+    "image": "28.png",
+    "detail_image": "28-detail.png"
+  },
+  {
+    "name": "群攻邀请",
+    "image": "29.png",
+    "detail_image": "29-detail.png"
+  },
+  {
+    "name": "连击邀请",
+    "image": "30.png",
+    "detail_image": "30-detail.png"
+  },
+  {
+    "name": "欢愉邀请",
+    "image": "31.png",
+    "detail_image": "31-detail.png"
+  },
+  {
+    "name": "奇兽花园概念股",
+    "image": "32.png",
+    "detail_image": "32-detail.png"
+  },
+  {
+    "name": "开拓银轨概念股",
+    "image": "33.png",
+    "detail_image": "33-detail.png"
+  },
+  {
+    "name": "追击概念股",
+    "image": "34.png",
+    "detail_image": "34-detail.png"
+  },
+  {
+    "name": "持续伤害概念股",
+    "image": "35.png",
+    "detail_image": "35-detail.png"
+  },
+  {
+    "name": "连击概念股",
+    "image": "36.png",
+    "detail_image": "36-detail.png"
+  },
+  {
+    "name": "召唤概念股",
+    "image": "37.png",
+    "detail_image": "37-detail.png"
+  },
+  {
+    "name": "欢愉概念股",
+    "image": "38.png",
+    "detail_image": "38-detail.png"
+  },
+  {
+    "name": "反击概念股",
+    "image": "39.png",
+    "detail_image": "39-detail.png"
+  },
+  {
+    "name": "增发货币",
+    "image": "40.png",
+    "detail_image": "40-detail.png",
+    "dimmed": true
+  },
+  {
+    "name": "二手市场",
+    "image": "41.png",
+    "detail_image": "41-detail.png",
+    "dimmed": true
+  },
+  {
+    "name": "人身意外险",
+    "image": "42.png",
+    "detail_image": "42-detail.png",
+    "dimmed": true
+  },
+  {
+    "name": "白银时代",
+    "image": "43.png",
+    "detail_image": "43-detail.png",
+    "dimmed": true
+  },
+  {
+    "name": "粗星佩佩",
+    "image": "44.png",
+    "detail_image": "44-detail.png",
+    "dimmed": true
+  },
+  {
+    "name": "人才下沉",
+    "image": "45.png",
+    "detail_image": "45-detail.png",
+    "dimmed": true
+  },
+  {
+    "name": "英雄登场",
+    "image": "46.png",
+    "detail_image": "46-detail.png",
+    "dimmed": true
+  },
+  {
+    "name": "战力飙升",
+    "image": "47.png",
+    "detail_image": "47-detail.png",
+    "dimmed": true
+  },
+  {
+    "name": "提前登场",
+    "image": "48.png",
+    "detail_image": "48-detail.png",
+    "dimmed": true
+  },
+  {
+    "name": "光环采购",
+    "image": "49.png",
+    "detail_image": "49-detail.png",
+    "dimmed": true
+  },
+  {
+    "name": "青梅牛马",
+    "image": "50.png",
+    "detail_image": "50-detail.png",
+    "dimmed": true
+  },
+  {
+    "name": "星间旅人邀请",
+    "image": "51.png",
+    "detail_image": "51-detail.png",
+    "dimmed": true
+  },
+  {
+    "name": "小小巨人邀请",
+    "image": "52.png",
+    "detail_image": "52-detail.png",
+    "dimmed": true
+  },
+  {
+    "name": "梦境交织邀请",
+    "image": "53.png",
+    "detail_image": "53-detail.png",
+    "dimmed": true
+  },
+  {
+    "name": "黄金大饭店邀请",
+    "image": "54.png",
+    "detail_image": "54-detail.png",
+    "dimmed": true
+  },
+  {
+    "name": "追击邀请",
+    "image": "55.png",
+    "detail_image": "55-detail.png",
+    "dimmed": true
+  },
+  {
+    "name": "能量邀请",
+    "image": "56.png",
+    "detail_image": "56-detail.png",
+    "dimmed": true
+  },
+  {
+    "name": "仙舟舰队概念股",
+    "image": "57.png",
+    "detail_image": "57-detail.png",
+    "dimmed": true,
+    "brightness_gain": 3
+  },
+  {
+    "name": "群攻概念股",
+    "image": "58.png",
+    "detail_image": "58-detail.png",
+    "dimmed": true
+  },
+  {
+    "name": "击破概念股",
+    "image": "59.png",
+    "detail_image": "59-detail.png",
+    "dimmed": true
+  },
+  {
+    "name": "能量概念股",
+    "image": "60.png",
+    "detail_image": "60-detail.png",
+    "dimmed": true
+  }
+]

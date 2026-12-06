@@ -127,12 +127,12 @@ class HttpTests(unittest.TestCase):
 
     def test_every_cli_command_has_a_route(self):
         commands = {"status", "battle-result", "stop", "resync", "screenshot", "navigate", "observe",
-                    "prepare", "overlay", "rewards"}
+                    "prepare", "overlay", "rewards", "reroll"}
         actions = {"click", "drag", "press", "move", "collect", "start-battle", "continue-battle",
                    "environment", "strategy-refresh", "strategy-choose", "protagonist-open",
                    "protagonist-character", "protagonist-aura", "protagonist-refresh",
                    "protagonist-confirm", "sell", "shop-open", "shop-close", "refresh", "supply-refresh", "supply-choose",
-                   "encounter-refresh", "encounter-choose", "armament-open", "armament-choose", "buy-experience",
+                   "encounter-refresh", "encounter-choose", "armament-open", "armament-choose", "armament-priority", "buy-experience",
                    "trail-shop-open", "trail-shop-buy", "trail-shop-close", "double-dragons",
                    "tea-break-choose", "tea-break-commission", "special-use", "special-choose", "buy", "settle"}
         self.assertEqual({path[1:] for path in service.ROUTES} | {"stop"}, commands | actions)

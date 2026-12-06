@@ -112,6 +112,7 @@ class Session:
         self.battle_monitor = None
         self.overlay = None
         self.overlay_error = None
+        self.reroll_process = None
         self.collector = None
 
     def connect(self):
@@ -273,7 +274,7 @@ class Session:
         if self.armament is None:
             self.armament = Armament(self.controller)
         result = self.armament.execute(self, action, value)
-        if action == "choose" and result["result"] == "success":
+        if action in {"choose", "priority"} and result["result"] == "success":
             self.queue_collection(result)
         return result
 
@@ -531,10 +532,17 @@ class Session:
     def stop(self):
         with self.metadata_lock:
             self.stopping = True
+            if self.reroll_process is not None:
+                self.reroll_process.kill()
         if self.battle_monitor is not None:
             self.battle_monitor.stop()
         if self.collector is not None:
             self.collector.stop()
+
+
+def reroll(session, data):
+    from flow.reroll import reroll as run
+    return session.run("reroll", lambda: run(session, data))
 
 
 def navigate(session, data):
@@ -629,6 +637,7 @@ ROUTES = {
     "/sell": lambda session, data: session.run("sell", lambda: session.sell_character(data["from"])),
     "/armament-open": lambda s, d: s.run("armament-open", lambda: s.armament_action("open", d["slot"])),
     "/armament-choose": lambda s, d: s.run("armament-choose", lambda: s.armament_action("choose", d["option"])),
+    "/armament-priority": lambda s, d: s.run("armament-priority", lambda: s.armament_action("priority", d["equipment"])),
     "/special-use": lambda s, d: s.run("special-use", lambda: s.special_action("use", d["item"], d["target"])),
     "/special-choose": lambda s, d: s.run("special-choose", lambda: s.special_action("choose", d["option"])),
     "/buy": lambda s, d: s.run("buy", lambda: s.buy_character(d["slot"])),
@@ -638,6 +647,7 @@ ROUTES = {
     "/tea-break-choose": tea_break("choose"),
     "/tea-break-commission": tea_break("commission"),
     "/refresh": lambda session, data: session.run("refresh", session.refresh_shop),
+    "/reroll": reroll,
     "/navigate": navigate,
     "/environment": environment,
     "/observe": lambda session, data: session.run("observe", session.observe),
@@ -720,6 +730,8 @@ def request(command, info=None, data=None):
                     "strategy-choose", "prepare", "continue-battle", "settle"}
         or command.startswith(("protagonist", "supply", "encounter", "tea-break"))
     ) else 30
+    if command == "reroll":
+        timeout = None  # 刷局跨多场战斗，由 stop 中止。
     # 防：批量经验购买逐次等待确认，超过默认单条命令通信时限。
     if command == "buy-experience":
         timeout += min(5 * (data["xp"] // 4), 3600)

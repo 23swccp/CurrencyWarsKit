@@ -97,6 +97,34 @@ class ArmamentTests(TestCase):
         self.assertEqual(session.controller.clicks, [])
         session.collector.request.assert_not_called()
 
+    def test_priority_uses_order_and_stops_on_unknown_or_no_match(self):
+        for ids, expected, clicks in [
+                (["a", "b", "c", "d"], "success", [(1464, 283)]),
+                (["a", None, "c", "d"], "highest", [(1464, 283)]),
+                (["a", None, "c", "d"], "uncertain", []),
+                (["a", None, "c", "d"], "unknown_none", []),
+                (["a", "b", "c", "d"], "failed", [])]:
+            with self.subTest(ids=ids, expected=expected):
+                session = self.session("simple")
+                session.controller.image = frame("simple", "panel")
+                session.controller.following = iter((frame("simple", "received"),))
+                options = [{"name": str(i), "equipment": {"id": item} if item else {"unknown": True}}
+                           for i, item in enumerate(ids)]
+                before = {"result": "success", "screen": "武装箱选择", "source": "bench_8", "options": options}
+                priorities = (["d", "a"] if expected == "highest" else ["missing"]
+                              if expected in {"failed", "unknown_none"} else ["missing", "d", "a"])
+                with patch("screens.armament.read", return_value=before):
+                    with self.assertLogs("cw", level="INFO") as logs:
+                        result = ROUTES["/armament-priority"](session, {"equipment": priorities})
+                outcome = {"highest": "success", "unknown_none": "uncertain"}.get(expected, expected)
+                self.assertEqual(result["result"], outcome, result)
+                self.assertEqual(session.controller.clicks, clicks)
+                self.assertEqual(session.collector.request.call_count, int(expected in {"success", "highest"}))
+                self.assertIn("armament-priority", logs.output[-1])
+                if expected not in {"success", "highest"}:
+                    self.assertIn(result["message"], logs.output[-1])
+                    self.assertEqual(result["reason"], "no_match" if expected == "failed" else "equipment_unknown")
+
     def test_unconfirmed_pipeline_returns_latest_frame_without_retrying(self):
         for action, state, following, args in (
             ("open", "bench", "panel", {"slot": "bench_5"}),
