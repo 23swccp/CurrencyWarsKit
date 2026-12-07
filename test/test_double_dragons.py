@@ -51,6 +51,23 @@ class DoubleDragonsTests(TestCase):
         self.assertEqual(result["joined_trait"], "连击")
         self.assertEqual(controller.clicks, [(1166, 270), (1490, 597)])
 
+    def test_auto_choice_uses_real_saved_frames_and_resumes(self):
+        from flow.auto_choice import resolve
+        controller = Replay([frame(10), frame(60), frame(90)])
+        self.assertTrue(controller.set_screenshot_use_raw_size(True))
+        self.assertTrue(controller.post_connection().wait().succeeded)
+        session = Mock()
+        session.stopping = False
+        session.controller = controller
+        session.preparation_reader.return_value = self.reader
+        session.preparation_frame.side_effect = lambda: controller.image
+        session.save_image.return_value = {"screenshot": "double.png"}
+        session.enter_preparation.return_value = {"result": "success", "screen": "备战"}
+        result = resolve(session, double_dragons.read(self.reader, frame(10)))
+        self.assertEqual((result["result"], result["screen"]), ("success", "备战"))
+        self.assertEqual(controller.clicks, [(1166, 270), (1490, 597)])
+        session.enter_preparation.assert_called_once_with(stop_at_entry=False)
+
     def test_unknown_trait_stops_before_click(self):
         session = Mock()
         session.preparation_reader.return_value = self.reader

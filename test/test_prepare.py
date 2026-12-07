@@ -100,6 +100,18 @@ class PreparationFlowTests(unittest.TestCase):
         self.flow.reader.observe.assert_called_once_with("frame-4")
         self.assertEqual(result["gold"], 31)
 
+    def test_stop_at_entry_preserves_hero_and_tea_break(self):
+        for screen in ("选择主角", "幕后茶歇"):
+            with self.subTest(screen=screen):
+                scene = {"result": "success", "screen": screen, "stage": "entry", "node": "1-9"}
+                self.flow.confirm = Mock(side_effect=lambda *args, **kwargs: setattr(self.flow, "image", "entry") or scene)
+                self.flow.reader.observe.return_value = {"result": "success", "node": "1-9", "health": 75}
+                result = self.flow.enter(stop_at_entry=True)
+                self.assertEqual((result["screen"], result["stage"], result["health"]), (screen, "entry", 75))
+                self.assertEqual(result["screenshot"], "entry.png")
+                self.session.controller.post_click.assert_not_called()
+                self.sweep.assert_not_called()
+
     def test_uncertain_synthesis_after_input_does_not_publish_old_board_data(self):
         with patch("flow.prepare.synthesize", return_value=("preview", {},
                    {"result": "uncertain", "message": "预览待核对", "completed": []}, True)):
@@ -346,7 +358,7 @@ class PreparationSessionTests(unittest.TestCase):
             session.enter_preparation()
             session.enter_preparation("frame")
         flow.assert_called_once_with(session)
-        self.assertEqual(flow.return_value.enter.call_args_list, [call(None, 0), call("frame", 0)])
+        self.assertEqual(flow.return_value.enter.call_args_list, [call(None, 0, False), call("frame", 0, False)])
         session.battle.begin.assert_has_calls([call(result), call(result)])
 
     def test_strategy_choice_resumes_existing_collection_progress(self):

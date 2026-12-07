@@ -1,5 +1,6 @@
 """货币战争首页导航、最高职级复位与开始对局。"""
 
+import re
 from time import monotonic, sleep
 
 from maa.pipeline import JOCR, JRecognitionType
@@ -35,6 +36,7 @@ class Navigator:
         from game.equipment import Equipment
         self.session = session
         self.clicked = False
+        self.stop_at_boss = False
         self.equipment = Equipment()
         self.resource = Resource()
         if not self.resource.use_cpu() or not self.resource.post_ocr_model(MODEL).wait().succeeded:
@@ -75,9 +77,14 @@ class Navigator:
         if not self.session.controller.post_click(x, y).wait().succeeded:
             raise InputUncertain("导航点击失败，输入结果不确定；请重新观察")
 
-    def run(self, option=None):
+    def run(self, option=None, targets=None, patterns=None, stop_at_boss=False):
         from game.input import ERRORS, InputUncertain
+        self.stop_at_boss = stop_at_boss
         try:
+            if targets is not None:
+                return self.choose_environment_priority(targets)
+            if patterns is not None:
+                return self.choose_environment_priority(patterns, regex=True)
             return self.navigate() if option is None else self.choose_environment(option)
         except NavigationStopped as error:
             return error.result
@@ -197,7 +204,10 @@ class Navigator:
 
     def opening(self):
         self.wait_text((470, 170, 240, 65), "本场对局首领")
-        self.wait_text((1200, 940, 410, 90), "下一步")
+        image = self.wait_text((1200, 940, 410, 90), "下一步")
+        if self.stop_at_boss:
+            return {**self.session.save_image(image), "result": "success", "screen": "首领信息",
+                    "message": "已到达首领信息页，保留现场"}
         sleep(3)  # 实机页面文字出现后按钮尚未响应，按用户要求再多等两秒。
         self.click(*NEXT)
         self.wait_text((830, 930, 280, 80), "点击空白处继续")
@@ -219,11 +229,147 @@ class Navigator:
             sleep(0.3)
             image = self.capture_image()
 
-    def choose_environment(self, option):
+    def read_partner(self, branches):
+        from screens.boss_info import read
+        from flow.opening_rules import normalize
+
+        class Reader:
+            def text(self, image, label, roi):
+                return "".join(self_outer.texts(image, roi))
+
+        self_outer = self
+        image = self.capture_image()
+        result = read(Reader(), image)
+        # 防：当前页面不是首领介绍，不能当作伙伴未出现。
+        if result is None:
+            return {**self.session.save_image(image), "result": "uncertain", "message": "未确认首领信息页"}
+        if result["result"] != "success":
+            return {**self.session.save_image(image), **result}
+        partner = normalize(result["partner"])
+        for index, branch in enumerate(branches):
+            present = partner == normalize(branch["target"])
+            if present == (branch["mode"] == "present"):
+                return {**self.session.save_image(image), **result, "branch": index,
+                        "message": f"伙伴 {result['partner']}，命中第 {index + 1} 条条件"}
+        return {**self.session.save_image(image), **result, "branch": "otherwise",
+                "message": f"伙伴 {result['partner']}，走其他情况"}
+
+    def read_affixes(self, branches):
+        from flow.opening_rules import catalog, read_affixes
+
+        image = self.capture_image()
+        # 防：词条区域坐标只适用于首领信息页。
+        if not any("".join(text.split()) == "本场对局首领"
+                   for text in self.texts(image, (450, 170, 270, 65))):
+            return {**self.session.save_image(image), "result": "uncertain", "message": "未确认首领信息页"}
+        rows = self.texts(image, (30, 930, 1170, 100))
+        names = {entry["name"] for entry in catalog()}
+        found, _ = read_affixes({"observed": rows, "complete": False}, names)
+        result = {**self.session.save_image(image), "screen": "首领信息", "affixes": sorted(found),
+                  "affix_texts": rows}
+        for index, branch in enumerate(branches):
+            # 防：底部可能漏读或合并词条，不能根据未识别到证明缺席。
+            if branch["target"] not in found:
+                return {**result, "result": "uncertain", "message": f"首领词条未完整识别：{branch['target']}"}
+            if branch["mode"] == "present":
+                return {**result, "result": "success", "branch": index,
+                        "message": f"首领词条命中第 {index + 1} 条条件"}
+        return {**result, "result": "success", "branch": "otherwise", "message": "首领词条走其他情况"}
+
+    def refresh_environment_count(self, image):
+        text = "".join(self.texts(image, (700, 955, 155, 60)))
+        match = re.fullmatch(r"剩余次数[:：](\d+)", "".join(text.split()))
+        return int(match[1]) if match else None
+
+    def refresh_environment(self, before):
+        task = "RefreshEnvironment"
+        pipeline = {task: {"recognition": {"type": "OCR", "param": {
+            "expected": ["剩余次数"], "roi": [700, 955, 155, 60]}},
+            "action": {"type": "Click", "param": {"target": [672, 984, 1, 1]}},
+            "post_delay": 300}}
+        self.clicked = True
+        job = run_pipeline(self.tasker, task, pipeline)
+        # 防：刷新任务未完成时无法确认是否已发出点击。
+        if not job.succeeded:
+            detail = job.get()
+            nodes = [(node.name, node.completed) for node in detail.nodes] if detail else None
+            return None, f"投资环境刷新任务未完成：{task}，节点：{nodes}"
+        deadline = monotonic() + 8
+        while True:
+            image = self.capture_image()
+            count = self.refresh_environment_count(image)
+            if count == before - 1:
+                return image, None
+            # 防：刷新后的次数未读出或未减少，不能重复点击。
+            if monotonic() >= deadline:
+                return image, "投资环境刷新后的剩余次数待确认"
+            sleep(0.3)
+
+    def choose_environment_priority(self, targets, regex=False):
+        from flow.opening_rules import normalize
+        from screens.environment import CARDS
+
+        image = self.capture_image()
+        refresh_sent = False
+        matchers = [re.compile(target) for target in targets] if regex else None
+        while True:
+            # 防：当前不在三卡投资环境页时，卡片坐标不能用于选择。
+            if not any("投资环境" in value for value in self.texts(image, (850, 65, 240, 75))):
+                return {**self.session.save_image(image), "result": "uncertain", "input_sent": False, "refresh_sent": refresh_sent,
+                        "message": "当前未确认投资环境页面"}
+            names = []
+            for x, y, width, _ in CARDS:
+                titles = self.texts(image, (x, y, width, 34))
+                # 防：标题漏读时无法判断更高优先级的目标是否存在。
+                if len(titles) != 1 or not normalize(titles[0]):
+                    return {**self.session.save_image(image), "result": "uncertain", "input_sent": False, "refresh_sent": refresh_sent,
+                            "message": "投资环境候选名称未读全"}
+                names.append(normalize(titles[0]))
+            for index, target in enumerate(targets):
+                matches = ([i for i, name in enumerate(names) if matchers[index].search(name)]
+                           if regex else [i for i, name in enumerate(names) if name == normalize(target)])
+                if matches:
+                    # 防：读取候选期间服务停止，不再选择环境。
+                    if self.session.stopping:
+                        return {**self.session.save_image(image), "result": "failed", "input_sent": False,
+                                "refresh_sent": refresh_sent, "message": "服务正在停止"}
+                    option = matches[0] + 1
+                    actual = names[matches[0]]
+                    result = self.choose_environment(option, expected=actual)
+                    return {**result, "target": actual if regex else target, "refresh_sent": refresh_sent}
+            count = self.refresh_environment_count(image)
+            # 防：次数漏读时不能判断是否还有刷新机会。
+            if count is None:
+                return {**self.session.save_image(image), "result": "uncertain", "input_sent": False, "refresh_sent": refresh_sent,
+                        "message": "投资环境刷新次数待确认"}
+            if count == 0:
+                return {**self.session.save_image(image), "result": "failed", "reason": "no_match", "input_sent": False, "refresh_sent": refresh_sent,
+                        "message": "投资环境未命中，刷新次数已用尽"}
+            # 防：读取刷新次数期间服务停止，不再刷新环境。
+            if self.session.stopping:
+                return {**self.session.save_image(image), "result": "failed", "input_sent": False,
+                        "refresh_sent": refresh_sent, "message": "服务正在停止"}
+            refresh_sent = True
+            refreshed, error = self.refresh_environment(count)
+            if error:
+                if refreshed is None:
+                    refreshed = self.capture_image()
+                return {**self.session.save_image(refreshed), "result": "uncertain", "input_sent": False, "refresh_sent": refresh_sent,
+                        "message": error}
+            image = refreshed
+
+    def choose_environment(self, option, expected=None):
         from screens.environment import CARDS, REVEAL_CONFIRM, random_reveal
 
         # 防：option 坐标只适用于投资环境页。
-        image = self.wait_text((850, 65, 240, 75), "投资环境")
+        if expected is None:
+            image = self.wait_text((850, 65, 240, 75), "投资环境")
+        else:
+            image = self.capture_image()
+            # 防：判断目标之后游戏已离开投资环境页。
+            if not any("投资环境" in value for value in self.texts(image, (850, 65, 240, 75))):
+                return {**self.session.save_image(image), "result": "uncertain", "input_sent": False,
+                        "message": "目标选择前未确认投资环境页面"}
         x, y, width, _ = CARDS[option - 1]
         titles = self.texts(image, (x, y, width, 34))
         # 防：目标卡标题漏读，无法判断是否需要确认随机环境。
@@ -231,6 +377,12 @@ class Navigator:
             return {**self.session.save_image(image), "result": "uncertain", "needs_ai": True,
                     "action": "choose_environment", "option": option, "input_sent": False,
                     "message": "投资环境名称待确认"}
+        # 防：识别候选后界面变化或标题 OCR 不一致时不能点击原槽位。
+        if expected is not None:
+            from flow.opening_rules import normalize
+            if len(titles) != 1 or normalize(titles[0]) != normalize(expected):
+                return {**self.session.save_image(image), "result": "uncertain", "input_sent": False,
+                        "message": "目标投资环境已变化或名称待确认"}
         is_blue_sea = any("".join(value.split()) == "蓝海" for value in titles)
         self.click(*OPTIONS[option - 1])
         self.wait_text((770, 950, 385, 75), "确认")
@@ -264,7 +416,8 @@ class Navigator:
                     "message": "随机环境确认后请查看备战和开场说明" if job.succeeded else "随机环境确认结果待核对"}
         self.click(*DISMISS_INTRO)
         return {**self.session.capture(), "result": "uncertain", "action": "choose_environment",
-                "option": option, "message": "已确认投资环境，等待 4 秒后点击一次左下角；请查看截图确认备战页"}
+                "option": option, "input_sent": True,
+                "message": "已确认投资环境，等待 4 秒后点击一次左下角；请查看截图确认备战页"}
 
 
 def current_screen(texts):

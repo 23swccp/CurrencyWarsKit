@@ -135,6 +135,13 @@ class StrategyOperationTests(unittest.TestCase):
         patch("screens.strategy.sleep").start()
         patch("screens.strategy.monotonic", side_effect=count()).start()
 
+    def test_changed_expected_option_stops_before_click(self):
+        expected = {**observation()["options"][1], "name": "另一策略"}
+        result = self.op.execute("choose", 2, expected=expected)
+        self.assertEqual(result["result"], "uncertain")
+        self.assertIn("选项已变化", result["message"])
+        self.session.controller.post_click.assert_not_called()
+
     def test_read_returns_same_frame_and_sends_no_input(self):
         result = self.op.run()
         self.assertEqual(result["result"], "success")
@@ -265,7 +272,7 @@ class StrategySessionTests(unittest.TestCase):
             session.investment_strategy("refresh", 2)
         reader.assert_called_once_with(session.preparation)
         self.assertEqual(operation.call_count, 2)
-        operation.return_value.execute.assert_has_calls([call("read", None, None), call("refresh", 2, None)])
+        operation.return_value.execute.assert_has_calls([call("read", None, None, None), call("refresh", 2, None, None)])
 
 
 

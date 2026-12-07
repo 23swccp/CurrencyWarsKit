@@ -15,7 +15,9 @@ class NavigationTests(unittest.TestCase):
     def navigator(self, observations):
         nav = Navigator.__new__(Navigator)
         nav.clicked = False
+        nav.stop_at_boss = False
         nav.session = Mock()
+        nav.session.stopping = False
         nav.session.capture.return_value = {"screenshot": "test.png"}
         nav.session.save_image.return_value = {"screenshot": "after-esc.png"}
         nav.session.controller.post_click_key.return_value.wait.return_value.succeeded = True
@@ -150,6 +152,15 @@ class NavigationTests(unittest.TestCase):
         recognize.assert_called_once_with("image", nav.read, nav.equipment)
         nav.session.save_image.assert_called_once_with("image")
 
+    def test_opening_can_stop_at_boss_before_clicking(self):
+        nav = self.navigator([])
+        nav.stop_at_boss = True
+        nav.wait_text = Mock(side_effect=["title-frame", "boss-frame"])
+        result = Navigator.opening(nav)
+        self.assertEqual((result["result"], result["screen"]), ("success", "首领信息"))
+        nav.session.save_image.assert_called_once_with("boss-frame")
+        nav.click.assert_not_called()
+
     def test_environment_waits_for_all_cards_and_returns_one_frame(self):
         nav = self.navigator([])
         nav.read = Mock()
@@ -203,6 +214,235 @@ class NavigationTests(unittest.TestCase):
                 nav.run()
         nav.session.controller.post_click_key.assert_called_once_with(0x1B)
         nav.session.save_image.assert_not_called()
+
+    def test_partner_node_matches_order_and_stops_on_unknown(self):
+        branches = [{"mode": "present", "target": "其他"}, {"mode": "present", "target": "珠珠鱼"}]
+        nav = self.navigator([])
+        nav.texts.side_effect = [["本场对局首领"], ["珠珠鱼"]]
+        result = nav.read_partner(branches)
+        self.assertEqual(result["branch"], 1)
+        nav.texts.side_effect = [["本场对局首领"], ["未知伙伴"]]
+        result = nav.read_partner(branches)
+        self.assertEqual(result["result"], "uncertain")
+        self.assertNotIn("branch", result)
+        nav.click.assert_not_called()
+
+    def test_affix_node_uses_observed_matches_and_stops_on_absence(self):
+        nav = self.navigator([])
+        branches = [{"mode": "absent", "target": "后台熄火"},
+                    {"mode": "present", "target": "追忆时耗"}]
+        nav.texts.side_effect = [["本场对局首领"], ["敌人难度86", "哈后台熄火", "追忆时耗"]]
+        result = nav.read_affixes(branches)
+        self.assertEqual(result["branch"], 1)
+        self.assertEqual(result["affixes"], ["后台熄火", "追忆时耗"])
+        nav.texts.side_effect = [["本场对局首领"], ["追忆时耗"]]
+        result = nav.read_affixes(branches)
+        self.assertEqual(result["result"], "uncertain")
+        self.assertNotIn("branch", result)
+        nav.click.assert_not_called()
+
+    def test_affix_node_requires_boss_page(self):
+        nav = self.navigator([])
+        nav.texts.return_value = ["投资环境"]
+        result = nav.read_affixes([{"mode": "present", "target": "后台熄火"}])
+        self.assertEqual(result["result"], "uncertain")
+        self.assertEqual(nav.texts.call_count, 1)
+        nav.click.assert_not_called()
+
+    def test_saved_boss_frame_reads_affixes_with_real_ocr(self):
+        from flow.native_reroll import affix_decision
+        with Image.open(Path(__file__).parent / "fixtures" / "navigation" / "boss-recording.jpg") as source:
+            frame = np.asarray(source.convert("RGB"))[:, :, ::-1].copy()
+        session = Mock()
+        session.controller = ImageController(frame)
+        self.assertTrue(session.controller.set_screenshot_use_raw_size(True))
+        self.assertTrue(session.controller.post_connection().wait().succeeded)
+        session.save_image.return_value = {"screenshot": "boss.jpg"}
+        nav = Navigator(session)
+        result = nav.read_affixes([])
+        self.assertEqual(result["result"], "success")
+        self.assertEqual(set(result["affixes"]),
+                         {"侵蚀·第三位面强化", "冷冻冬眠", "正当防卫", "永久创伤"})
+        self.assertEqual(affix_decision("正当防卫", result["affixes"])[0], "advance")
+        self.assertEqual(affix_decision("!正当防卫", result["affixes"])[0], "restart")
+        self.assertEqual(affix_decision("!后台熄火", result["affixes"])[0], "uncertain")
+
+    def test_environment_priority_uses_target_order_and_rechecks_card(self):
+        nav = self.navigator([])
+        nav.texts.side_effect = [["投资环境"], ["蓝海"], ["经济过热"], ["其他"]]
+        nav.choose_environment = Mock(return_value={"result": "uncertain", "message": "请核对现场"})
+        result = nav.run(targets=["经济过热", "蓝海"])
+        nav.choose_environment.assert_called_once_with(2, expected="经济过热")
+        self.assertEqual(result["target"], "经济过热")
+
+    def test_environment_patterns_match_live_titles_and_recheck_chosen_name(self):
+        nav = self.navigator([])
+        nav.texts.side_effect = [["投资环境"], ["蓝海"], ["新环境·增益"], ["其他"]]
+        nav.choose_environment = Mock(return_value={"result": "uncertain", "input_sent": True})
+        result = nav.run(patterns=["^新环境增益$", "蓝海"])
+        nav.choose_environment.assert_called_once_with(2, expected="新环境增益")
+        self.assertEqual(result["target"], "新环境增益")
+
+    def test_environment_pattern_matching_rejects_incomplete_titles(self):
+        nav = self.navigator([])
+        nav.texts.side_effect = [["投资环境"], ["蓝海"], [], ["其他"]]
+        nav.choose_environment = Mock()
+        result = nav.run(patterns=["蓝海"])
+        self.assertEqual(result["result"], "uncertain")
+        nav.choose_environment.assert_not_called()
+
+    def test_environment_patterns_use_real_ocr_on_saved_frame(self):
+        with Image.open(Path(__file__).parent / "fixtures" / "environment" / "blue-sea-menu.webp") as source:
+            frame = np.asarray(source.convert("RGB"))[:, :, ::-1].copy()
+        session = Mock()
+        session.stopping = False
+        session.controller = ImageController(frame)
+        self.assertTrue(session.controller.set_screenshot_use_raw_size(True))
+        self.assertTrue(session.controller.post_connection().wait().succeeded)
+        nav = Navigator(session)
+        nav.choose_environment = Mock(return_value={"result": "uncertain", "input_sent": True})
+        result = nav.run(patterns=["^召唤概念股$", "蓝海"])
+        nav.choose_environment.assert_called_once_with(2, expected="召唤概念股")
+        self.assertEqual(result["target"], "召唤概念股")
+
+    def test_environment_priority_incomplete_or_missed_never_clicks(self):
+        for titles, message in (([["投资环境"], ["蓝海"], [], ["其他"]], "未读全"),
+                                ([["投资环境"], ["蓝海"], ["其他"], ["第三项"], []], "次数待确认")):
+            with self.subTest(message=message):
+                nav = self.navigator([])
+                nav.texts.side_effect = titles
+                nav.choose_environment = Mock()
+                result = nav.run(targets=["经济过热"])
+                self.assertIn(message, result["message"])
+                self.assertFalse(result["input_sent"])
+                nav.choose_environment.assert_not_called()
+
+    def test_environment_priority_refreshes_then_selects(self):
+        nav = self.navigator([])
+        nav.texts.side_effect = [["投资环境"], ["蓝海"], ["其他"], ["第三项"], ["剩余次数：1"],
+                                 ["投资环境"], ["目标"], ["其他"], ["第三项"]]
+        nav.refresh_environment = Mock(return_value=("new-frame", None))
+        nav.choose_environment = Mock(return_value={"result": "uncertain"})
+        result = nav.run(targets=["目标"])
+        nav.refresh_environment.assert_called_once_with(1)
+        nav.choose_environment.assert_called_once_with(1, expected="目标")
+        self.assertEqual(result["target"], "目标")
+
+    def test_environment_priority_reports_confirmed_exhaustion(self):
+        nav = self.navigator([])
+        nav.texts.side_effect = [["投资环境"], ["蓝海"], ["其他"], ["第三项"], ["剩余次数：0"]]
+        nav.choose_environment = Mock()
+        result = nav.run(targets=["目标"])
+        self.assertEqual((result["result"], result["reason"]), ("failed", "no_match"))
+        nav.choose_environment.assert_not_called()
+
+    def test_environment_stop_during_read_prevents_selection_or_refresh(self):
+        import service
+        for matched in (True, False):
+            nav = self.navigator([])
+            nav.session = service.Session(1, "framepool")
+            nav.session.save_image = Mock(return_value={"screenshot": "last.png"})
+            values = iter([["投资环境"], ["目标" if matched else "其他"], ["其他"], ["第三项"], ["剩余次数：1"]])
+            def read(*_args):
+                value = next(values)
+                if value == ["第三项"]:
+                    nav.session.stopping = True
+                return value
+            nav.texts = Mock(side_effect=read)
+            nav.choose_environment = Mock()
+            nav.refresh_environment = Mock()
+            with self.subTest(matched=matched), self.assertLogs("cw", level="WARNING") as logs:
+                result = nav.session.run("environment-priority", lambda: nav.run(targets=["目标"]))
+            self.assertEqual(result["result"], "failed")
+            self.assertIn("停止", logs.output[0])
+            nav.choose_environment.assert_not_called()
+            nav.refresh_environment.assert_not_called()
+
+    def test_environment_priority_refresh_failure_does_not_repeat(self):
+        nav = self.navigator([])
+        nav.texts.side_effect = [["投资环境"], ["蓝海"], ["其他"], ["第三项"], ["剩余次数：1"]]
+        nav.refresh_environment = Mock(return_value=("last-frame", "刷新后的剩余次数待确认"))
+        result = nav.run(targets=["目标"])
+        self.assertEqual(result["result"], "uncertain")
+        self.assertFalse(result["input_sent"])
+        self.assertTrue(result["refresh_sent"])
+        nav.refresh_environment.assert_called_once_with(1)
+        nav.click.assert_not_called()
+
+    def test_environment_refresh_then_unreadable_titles_are_not_selection(self):
+        nav = self.navigator([])
+        nav.texts.side_effect = [["投资环境"], ["蓝海"], ["其他"], ["第三项"], ["剩余次数：1"],
+                                 ["投资环境"], []]
+        nav.refresh_environment = Mock(return_value=("new-frame", None))
+        result = nav.run(targets=["目标"])
+        self.assertEqual(result["result"], "uncertain")
+        self.assertFalse(result["input_sent"])
+        self.assertTrue(result["refresh_sent"])
+
+    def test_environment_refresh_count_on_saved_frame(self):
+        reader = Preparation()
+        self.addCleanup(reader.close)
+        reader.load_ocr()
+        with Image.open(Path(__file__).parent / "fixtures" / "environment" / "blue-sea-menu.webp") as source:
+            frame = np.asarray(source.convert("RGB"))[:, :, ::-1].copy()
+        nav = self.navigator([])
+        nav.texts = lambda image, roi: [item["text"] for item in reader.text_boxes(image, "刷新次数", roi)]
+        self.assertEqual(nav.refresh_environment_count(frame), 1)
+
+    def test_environment_refresh_pipeline_requires_count_decrease(self):
+        nav = self.navigator([])
+        nav.tasker = Mock()
+        nav.refresh_environment_count = Mock(side_effect=[1, 0])
+        job = Mock(succeeded=True)
+        with patch("flow.navigation.run_pipeline", return_value=job) as pipeline, patch("flow.navigation.sleep"):
+            image, error = nav.refresh_environment(1)
+        self.assertIsNone(error)
+        self.assertEqual(image, "after-esc-image")
+        self.assertEqual(pipeline.call_args.args[1], "RefreshEnvironment")
+        self.assertTrue(nav.clicked)
+
+    def test_environment_refresh_pipeline_on_saved_frame(self):
+        with Image.open(Path(__file__).parent / "fixtures" / "environment" / "blue-sea-menu.webp") as source:
+            frame = np.asarray(source.convert("RGB"))[:, :, ::-1].copy()
+        class Replay(ImageController):
+            def __init__(self):
+                super().__init__(frame)
+                self.clicks = []
+            def click(self, x, y):
+                self.clicks.append((x, y))
+                return True
+            def touch_down(self, contact, x, y, pressure):
+                return self.click(x, y)
+            def touch_up(self, contact):
+                return True
+        session = Mock()
+        session.controller = Replay()
+        self.assertTrue(session.controller.set_screenshot_use_raw_size(True))
+        self.assertTrue(session.controller.post_connection().wait().succeeded)
+        nav = Navigator(session)
+        nav.refresh_environment_count = Mock(return_value=0)
+        image, error = nav.refresh_environment(1)
+        self.assertIsNone(error)
+        self.assertIsNotNone(image)
+        self.assertEqual(session.controller.clicks, [(672, 984)])
+
+    def test_environment_priority_recheck_stops_if_target_changed(self):
+        nav = self.navigator([])
+        nav.texts.side_effect = [["投资环境"], ["其他"]]
+        result = nav.choose_environment(2, expected="经济过热")
+        self.assertFalse(result["input_sent"])
+        self.assertIn("已变化", result["message"])
+        nav.click.assert_not_called()
+
+    def test_previous_refresh_does_not_count_as_selection_input(self):
+        nav = self.navigator([])
+        nav.clicked = True
+        nav.texts.side_effect = [["投资环境"], ["目标"], ["其他"], ["第三项"]]
+        nav.choose_environment = Mock(return_value={"result": "uncertain", "input_sent": False,
+                                                     "message": "目标已变化"})
+        result = nav.run(targets=["目标"])
+        self.assertFalse(result["input_sent"])
+        nav.choose_environment.assert_called_once_with(1, expected="目标")
 
     def test_environment_choice_confirms_then_waits_and_dismisses_intro(self):
         nav = self.navigator([])

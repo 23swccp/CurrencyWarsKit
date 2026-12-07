@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QToolButton, QVBoxLayout, QWidget)
 
 from affix_menu import AffixList
-from flow.opening_rules import (AFFIX_DIR, ENVIRONMENT_DIR, LABELS, catalog, environment_catalog,
+from flow.opening_rules import (AFFIX_DIR, ENVIRONMENT_DIR, JUDGMENTS, LABELS, catalog, environment_catalog,
                                 evaluate, exits, layers, read_json, validate)
 from gui_style import DARK_STYLE
 
@@ -30,9 +30,17 @@ ACTIVE = "#70cfaa"
 PENDING = "#edb76d"
 SELECTED = "#b6a5ff"
 CARD_BACKGROUND = "#303643"
+JUDGMENTS_MENU = ("affix", "environment", "environment_select", "partner",
+                  "character_candidate", "character_owned", "equipment_candidate", "equipment_owned")
 MODE_LABELS = {
     "affix": {"present": "词条包含", "absent": "词条不含"},
     "environment": {"present": "候选包含", "absent": "候选不含"},
+    "environment_select": {"present": "选择目标"},
+    "partner": {"present": "伙伴是", "absent": "伙伴不是"},
+    "character_candidate": {"present": "候选包含", "absent": "候选不含"},
+    "character_owned": {"present": "拥有", "absent": "未拥有"},
+    "equipment_candidate": {"present": "候选包含", "absent": "候选不含"},
+    "equipment_owned": {"present": "已获得", "absent": "未获得"},
 }
 
 
@@ -233,7 +241,7 @@ class Card(QGraphicsRectItem):
             inlet = QGraphicsEllipseItem(width / 2 - 5, -5, 10, 10, self)
             inlet.setBrush(QColor(WIRE))
             inlet.setPen(QPen(Qt.PenStyle.NoPen))
-        marker = {"start": "●", "affix": "◇", "environment": "◇", "keep": "■", "restart": "↻"}[node["kind"]]
+        marker = {"start": "●", "keep": "■", "restart": "↻"}.get(node["kind"], "◇")
         self.text(marker, 15, 14, color=accent)
         title = self.text(LABELS[node["kind"]], 37, 12, color="#f0f2f7")
         title.setFont(QFont("Microsoft YaHei", 12, QFont.Weight.DemiBold))
@@ -241,7 +249,7 @@ class Card(QGraphicsRectItem):
             self.text("保留当前现场" if node["kind"] == "keep" else "放弃本局并重新开始", 37, 40, color="#bac2cf")
         if node["kind"] == "start":
             self.text("开始刷取", 37, 40, color="#bac2cf")
-        if node["kind"] in ("affix", "environment") and not node["branches"]:
+        if node["kind"] in JUDGMENTS and not node["branches"]:
             AddCondition(self)
         for i, (port, target) in enumerate(exits(node)):
             if node["kind"] == "start":
@@ -381,6 +389,7 @@ class Canvas(QGraphicsView):
 class Editor(QMainWindow):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.host = parent
         self.setWindowTitle("节点式开局 · 方案编辑器")
         self.resize(1150, 740)
         entries = catalog()
@@ -471,6 +480,10 @@ class Editor(QMainWindow):
         button(actions, "编辑", self.edit_branch)
         button(actions, "删条件", self.remove_branch)
         panel.addWidget(self.branch_controls, 1)
+        self.run_environment_button = button(panel, "执行此环境选择", self.run_environment)
+        self.run_partner_button = button(panel, "判断当前奇遇伙伴", self.run_partner)
+        self.run_affix_button = button(panel, "判断当前首领词条", self.run_affix)
+        self.run_judge_button = button(panel, "判断当前角色或装备", self.run_judge)
         self.reconnect_button = button(panel, "改接目标", self.reconnect_edge)
         self.disconnect_button = button(panel, "断开连接", self.disconnect_edge)
         self.delete_button = button(panel, "删除节点", self.delete_node)
@@ -660,7 +673,7 @@ class Editor(QMainWindow):
         node_id = self.selected()
         node = self.nodes[node_id] if node_id is not None else None
         edge = self.selected_edge()
-        affix = node is not None and node["kind"] in ("affix", "environment")
+        affix = node is not None and node["kind"] in JUDGMENTS
         if edge is not None:
             source = self.nodes[edge.source]
             if isinstance(edge.port, int):
@@ -676,6 +689,10 @@ class Editor(QMainWindow):
         self.reconnect_button.setVisible(edge is not None)
         self.delete_button.setVisible(node is not None and node["kind"] != "start")
         self.branch_controls.setVisible(affix)
+        self.run_environment_button.setVisible(node is not None and node["kind"] == "environment_select" and self.host is not None)
+        self.run_partner_button.setVisible(node is not None and node["kind"] == "partner" and self.host is not None)
+        self.run_affix_button.setVisible(node is not None and node["kind"] == "affix" and self.host is not None)
+        self.run_judge_button.setVisible(node is not None and node["kind"] in {"character_candidate", "character_owned", "equipment_candidate", "equipment_owned"} and self.host is not None)
         self.conditions.clear()
         if affix:
             for i, branch in enumerate(node["branches"], 1):
@@ -715,14 +732,14 @@ class Editor(QMainWindow):
     def create_node(self, kind, position):
         key = uuid4().hex[:8]
         child = {"kind": kind, "position": [position.x(), position.y()]}
-        if kind in ("affix", "environment"):
+        if kind in JUDGMENTS:
             child.update(branches=[], otherwise=None)
         self.nodes[key] = child
         return key
 
     def add_node_menu(self, position):
         menu = QMenu(self)
-        choices = {menu.addAction(LABELS[kind]): kind for kind in ("affix", "environment", "keep", "restart")}
+        choices = {menu.addAction(LABELS[kind]): kind for kind in (*JUDGMENTS_MENU, "keep", "restart")}
         action = menu.exec(position)
         if action in choices:
             point = self.canvas.mapToScene(self.canvas.viewport().rect().center())
@@ -736,7 +753,7 @@ class Editor(QMainWindow):
     def port_menu(self, node_id, port, position, scene_position=None):
         node = self.nodes[node_id]
         menu = QMenu(self)
-        add = {menu.addAction("新建 " + LABELS[kind]): kind for kind in ("affix", "environment", "keep", "restart")}
+        add = {menu.addAction("新建 " + LABELS[kind]): kind for kind in (*JUDGMENTS_MENU, "keep", "restart")}
         choices = menu.addMenu("连接已有节点")
         links = {choices.addAction(f"{LABELS[item['kind']]} · {key}"): key
                  for key, item in self.nodes.items() if key != node_id and item["kind"] != "start"}
@@ -765,8 +782,11 @@ class Editor(QMainWindow):
         node_id = self.selected()
         branches = self.nodes[node_id]["branches"]
         current = branches[index] if index is not None else None
-        if self.nodes[node_id]["kind"] == "environment":
+        if self.nodes[node_id]["kind"] in ("environment", "environment_select"):
             self.edit_environment(node_id, index, current)
+            return
+        if self.nodes[node_id]["kind"] != "affix":
+            self.edit_named_condition(node_id, index, current)
             return
         dialog = QDialog(self)
         dialog.setWindowTitle("首领词条条件")
@@ -843,12 +863,15 @@ class Editor(QMainWindow):
     def edit_environment(self, node_id, index, current):
         dialog = QDialog(self)
         dialog.setWindowTitle("投资环境条件")
+        if self.nodes[node_id]["kind"] == "environment_select":
+            dialog.setWindowTitle("投资环境选择 · 未命中默认刷新")
         dialog.resize(900, 620)
         layout = QVBoxLayout(dialog)
         form = QFormLayout()
         layout.addLayout(form)
         mode = QComboBox()
-        for key, label in MODE_LABELS["environment"].items():
+        kind = self.nodes[node_id]["kind"]
+        for key, label in MODE_LABELS[kind].items():
             mode.addItem(label, key)
         mode.setToolTip("判断三项投资环境候选；确认不包含需要完整识别。")
         name = QLineEdit(current["target"] if current else "")
@@ -921,6 +944,86 @@ class Editor(QMainWindow):
             else:
                 branches[index] = value
             self.changed(node_id)
+
+    def edit_named_condition(self, node_id, index, current):
+        kind = self.nodes[node_id]["kind"]
+        dialog = QDialog(self)
+        dialog.setWindowTitle(LABELS[kind] + "条件")
+        layout = QFormLayout(dialog)
+        mode = QComboBox()
+        for key, label in MODE_LABELS[kind].items():
+            mode.addItem(label, key)
+        name = QLineEdit(current["target"] if current else "")
+        if current:
+            mode.setCurrentIndex(mode.findData(current["mode"]))
+        layout.addRow("判断", mode)
+        layout.addRow("名称", name)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        ok.setEnabled(bool(name.text().strip()))
+        name.textChanged.connect(lambda value: ok.setEnabled(bool(value.strip())))
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addRow(buttons)
+        if dialog.exec():
+            value = {"mode": mode.currentData(), "target": name.text().strip(),
+                     "next": current["next"] if current else None}
+            branches = self.nodes[node_id]["branches"]
+            if index is None:
+                branches.append(value)
+            else:
+                branches[index] = value
+            self.changed(node_id)
+
+    def run_judge(self):
+        node = self.nodes[self.selected()]
+        if not node["branches"]:
+            self.status.setText("请先添加判断条件")
+            return
+        if "opening-judge" in self.host.processes:
+            self.status.setText("角色或装备判断正在执行")
+            return
+        args = ["opening-judge", "--kind", node["kind"], *("--branch=" + json.dumps(
+            {"mode": branch["mode"], "target": branch["target"]}, ensure_ascii=False) for branch in node["branches"])]
+        self.host.run_cli("opening-judge", args)
+
+    def run_affix(self):
+        branches = self.nodes[self.selected()]["branches"]
+        if not branches:
+            self.status.setText("请先添加词条条件")
+            return
+        if "opening-affix" in self.host.processes:
+            self.status.setText("首领词条判断正在执行")
+            return
+        args = ["opening-affix", *("--branch=" + json.dumps(
+            {"mode": branch["mode"], "target": branch["target"]}, ensure_ascii=False) for branch in branches)]
+        self.host.run_cli("opening-affix", args)
+
+    def run_partner(self):
+        node_id = self.selected()
+        branches = self.nodes[node_id]["branches"]
+        if not branches:
+            self.status.setText("请先添加伙伴条件")
+            return
+        if "opening-partner" in self.host.processes:
+            self.status.setText("伙伴判断正在执行")
+            return
+        args = ["opening-partner", *("--branch=" + json.dumps(
+            {"mode": branch["mode"], "target": branch["target"]}, ensure_ascii=False) for branch in branches)]
+        self.host.run_cli("opening-partner", args)
+
+    def run_environment(self):
+        node_id = self.selected()
+        targets = [branch["target"] for branch in self.nodes[node_id]["branches"]]
+        if not targets:
+            self.status.setText("请先添加投资环境目标")
+            return
+        parent = self.host
+        if "environment-priority" in parent.processes:
+            self.status.setText("投资环境选择正在执行")
+            return
+        parent.run_cli("environment-priority", ["act", "environment-priority",
+                                                *("--target=" + target for target in targets)])
 
     def add_branch(self):
         self.edit_condition()
@@ -1022,12 +1125,26 @@ class Editor(QMainWindow):
         layout.addWidget(environments)
         environments_complete = QCheckBox("已完整读取三项投资环境候选")
         layout.addWidget(environments_complete)
+        exhausted = QCheckBox("投资环境刷新次数已用尽")
+        layout.addWidget(exhausted)
+        extra = {}
+        for kind in ("partner", "character_candidate", "character_owned", "equipment_candidate", "equipment_owned"):
+            entry = QLineEdit()
+            entry.setPlaceholderText(LABELS[kind] + "，多个名称用逗号分隔")
+            complete_extra = QCheckBox("已完整读取")
+            layout.addWidget(entry)
+            layout.addWidget(complete_extra)
+            extra[kind] = (entry, complete_extra)
         button(layout, "演练", dialog.accept)
         dialog.resize(460, 310)
         if dialog.exec():
             self.preview({"affix": {"observed": rows.toPlainText().splitlines(), "complete": complete.isChecked()},
                           "environment": {"observed": environments.toPlainText().splitlines(),
-                                          "complete": environments_complete.isChecked()}})
+                                          "complete": environments_complete.isChecked(),
+                                          "refresh_exhausted": exhausted.isChecked()},
+                          **{kind: {"observed": [v.strip() for v in entry.text().split("，") if v.strip()],
+                                    "complete": checkbox.isChecked()}
+                             for kind, (entry, checkbox) in extra.items()}})
 
     def preview(self, sample):
         result = evaluate(self.plan, sample, self.icons)

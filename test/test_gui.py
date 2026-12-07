@@ -32,8 +32,7 @@ class GuiTests(unittest.TestCase):
         self.assertFalse(logo.pixmap().isNull())
         self.assertFalse(self.window.windowIcon().isNull())
 
-    def test_selected_cards_become_sra_expression(self):
-        self.window.username = "开拓者"
+    def test_selected_cards_become_native_expression(self):
         self.window.insert_card("!熄火")
         self.window.insert_card("首领强化")
         self.window.cards[0].setChecked(True)
@@ -41,14 +40,24 @@ class GuiTests(unittest.TestCase):
         self.window.start_reroll()
         action, args = self.cli.call_args.args
         self.assertEqual(action, "reroll")
+        self.assertEqual(args[0], "native-reroll")
         self.assertIn("--affix=!熄火 首领强化", args)
-        self.assertEqual(args[args.index("--username") + 1], "开拓者")
+        self.assertNotIn("--username", args)
 
-    def test_missing_username_prevents_run(self):
-        with patch("gui.QMessageBox.warning") as warning:
-            self.window.start_reroll()
-        warning.assert_called_once()
-        self.assertEqual(self.cli.call_count, 1)  # 初始状态查询
+    def test_quick_reroll_does_not_need_external_settings(self):
+        self.window.start_reroll()
+        action, args = self.cli.call_args.args
+        self.assertEqual((action, args[0]), ("reroll", "native-reroll"))
+
+    def test_quick_reroll_passes_user_character_and_limits(self):
+        self.window.character.setCurrentText("白露")
+        self.window.quantity.setValue(2)
+        self.window.refresh_limit.setValue(3)
+        self.window.start_reroll()
+        args = self.cli.call_args.args[1]
+        self.assertEqual(args[args.index("--character") + 1], "白露")
+        self.assertEqual(args[args.index("--quantity") + 1], "2")
+        self.assertEqual(args[args.index("--refresh-limit") + 1], "3")
 
     def test_invalid_response_logs_operation_and_error(self):
         from unittest.mock import Mock
@@ -194,7 +203,6 @@ class GuiTests(unittest.TestCase):
     def test_builtin_selections_pass_matching_modes_to_reroll(self):
         self.catalog.stop()
         self.window.load_catalog()
-        self.window.username = "开拓者"
         exact = next(card for card in self.window.cards if card.expression == "第一位面强化")
         excluded = next(card for card in self.window.cards if card.expression == "后台熄火")
         exact.setChecked(True)
@@ -267,6 +275,74 @@ class GuiTests(unittest.TestCase):
                     patch("opening_editor.QMessageBox.question", return_value=QMessageBox.StandardButton.Discard):
                 editor.open()
             self.assertEqual(editor.plan["name"], "同一文件的新名称")
+
+    def test_new_opening_nodes_can_be_created_and_round_trip(self):
+        from opening_editor import Editor, JUDGMENTS_MENU
+        from PySide6.QtCore import QPointF
+        editor = Editor()
+        for kind in JUDGMENTS_MENU:
+            key = editor.create_node(kind, QPointF(10, 10))
+            self.assertEqual(editor.nodes[key]["kind"], kind)
+            self.assertEqual(editor.nodes[key]["branches"], [])
+        editor.rebuild()
+        self.assertEqual(len(editor.cards), len(editor.nodes))
+        editor.close()
+
+    def test_character_node_passes_kind_and_conditions(self):
+        editor = self.window.opening_editor
+        editor.load_plan({"version": 1, "name": "角色", "nodes": {
+            "start": {"kind": "start", "next": "node"},
+            "node": {"kind": "character_candidate", "branches": [
+                {"mode": "present", "target": "角色", "next": "keep"}], "otherwise": "keep"},
+            "keep": {"kind": "keep"}}}, None)
+        editor.cards["node"].setSelected(True)
+        with patch.object(self.window, "run_cli") as run:
+            editor.run_judge()
+        action, args = run.call_args.args
+        self.assertEqual(action, "opening-judge")
+        self.assertEqual(args[2], "character_candidate")
+        self.assertEqual(json.loads(args[3][len("--branch="):])["target"], "角色")
+
+    def test_partner_node_passes_ordered_conditions(self):
+        editor = self.window.opening_editor
+        editor.load_plan({"version": 1, "name": "伙伴", "nodes": {
+            "start": {"kind": "start", "next": "partner"},
+            "partner": {"kind": "partner", "branches": [
+                {"mode": "present", "target": "珠珠鱼", "next": "keep"}], "otherwise": "keep"},
+            "keep": {"kind": "keep"}}}, None)
+        editor.cards["partner"].setSelected(True)
+        with patch.object(self.window, "run_cli") as run:
+            editor.run_partner()
+        action, args = run.call_args.args
+        self.assertEqual(action, "opening-partner")
+        self.assertEqual(json.loads(args[1][len("--branch="):]), {"mode": "present", "target": "珠珠鱼"})
+
+    def test_affix_node_passes_ordered_conditions(self):
+        editor = self.window.opening_editor
+        editor.load_plan({"version": 1, "name": "词条", "nodes": {
+            "start": {"kind": "start", "next": "affix"},
+            "affix": {"kind": "affix", "branches": [
+                {"mode": "present", "target": "后台熄火", "next": "keep"}], "otherwise": "keep"},
+            "keep": {"kind": "keep"}}}, None)
+        editor.cards["affix"].setSelected(True)
+        with patch.object(self.window, "run_cli") as run:
+            editor.run_affix()
+        action, args = run.call_args.args
+        self.assertEqual(action, "opening-affix")
+        self.assertEqual(json.loads(args[1][len("--branch="):]), {"mode": "present", "target": "后台熄火"})
+
+    def test_environment_node_runs_targets_in_order(self):
+        editor = self.window.opening_editor
+        editor.load_plan({"version": 1, "name": "选择", "nodes": {
+            "start": {"kind": "start", "next": "env"},
+            "env": {"kind": "environment_select", "branches": [
+                {"mode": "present", "target": "经济过热", "next": "keep"},
+                {"mode": "present", "target": "-h", "next": "keep"}], "otherwise": "keep"},
+            "keep": {"kind": "keep"}}}, None)
+        editor.cards["env"].setSelected(True)
+        with patch.object(self.window, "run_cli") as run:
+            editor.run_environment()
+        run.assert_called_once_with("environment-priority", ["act", "environment-priority", "--target=经济过热", "--target=-h"])
 
     def test_condition_labels_distinguish_affixes_and_environment_candidates(self):
         from PySide6.QtCore import QTimer

@@ -60,6 +60,26 @@ class ShopTests(unittest.TestCase):
         self.assertEqual(result["result"], "success")
         self.session.controller.post_click.assert_not_called()
 
+    def test_auto_refresh_does_not_click_when_mode_changed_to_paid(self):
+        from screens.shop import refresh
+        self.session.preparation_scene.return_value = scene("open")
+        result = refresh(self.session, expected_mode="free")
+        self.assertEqual(result["result"], "uncertain")
+        self.assertIn("刷新模式已变化", result["message"])
+        self.session.controller.post_click.assert_not_called()
+
+    def test_stop_during_refresh_observation_does_not_click(self):
+        from screens.shop import refresh
+        self.session.preparation_scene.return_value = scene("open")
+        def read_then_stop(*_args):
+            self.session.stopping = True
+            return {"refresh_mode": "free", "refresh_cost": 0, "free_refreshes": 1, "gold": 40}
+        with patch("screens.shop.read_refresh", side_effect=read_then_stop):
+            result = refresh(self.session, expected_mode="free")
+        self.assertEqual(result["result"], "failed")
+        self.assertIn("停止", result["message"])
+        self.session.controller.post_click.assert_not_called()
+
     def test_choice_before_switch_stops_without_input(self):
         self.session.preparation_scene.return_value = {"result": "success", "screen": "选择主角"}
         self.assertEqual(switch(self.session, "open")["result"], "failed")

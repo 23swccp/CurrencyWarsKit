@@ -319,9 +319,9 @@ class TeaBreak:
             self.capture()
         raise InputUncertain("茶歇结束后的备战界面待确认")
 
-    def execute(self, action, option=None, current=None):
+    def execute(self, action, option=None, current=None, expected=None):
         try:
-            result = self.perform(action, option, current)
+            result = self.perform(action, option, current, expected)
         except InputUncertain as error:
             result = {"result": "uncertain", "screen": SCREEN, "stage": self.current or "transition",
                       "needs_ai": True, "message": str(error)}
@@ -334,7 +334,7 @@ class TeaBreak:
             result["tea_break"] = self.evidence
         return result
 
-    def perform(self, action, option, current):
+    def perform(self, action, option, current, expected=None):
         self.current = current if current is not None else self.stage()
         if action == "advance":
             match self.current:
@@ -350,8 +350,8 @@ class TeaBreak:
                     return self.settle()
             return {"result": "failed", "screen": SCREEN if self.current else "未知",
                     "stage": self.current, "needs_ai": True, "message": "当前茶歇阶段无法自动推进"}
-        expected = "menu" if action == "choose" else "commission"
-        if self.current != expected:
+        expected_stage = "menu" if action == "choose" else "commission"
+        if self.current != expected_stage:
             return {"result": "failed", "screen": SCREEN if self.current else "未知",
                     "stage": self.current, "needs_ai": True, "message": "茶歇操作要求对应的选择界面"}
         before = read(self.reader, self.image, self.current)
@@ -360,4 +360,7 @@ class TeaBreak:
         selected_option = before["options"][index]
         if "unknown" in selected_option:
             return {**before, "message": "茶歇选项待确认"}
+        # 防：自动决策后目标卡或委托发生变化。
+        if expected is not None and selected_option != expected:
+            return {**before, "result": "uncertain", "message": "茶歇选项已变化，请重新判断"}
         return self.choose(index, selected_option) if action == "choose" else self.commission(index, before)

@@ -5,7 +5,12 @@ from pathlib import Path
 
 AFFIX_DIR = Path(__file__).resolve().parents[2] / "asset" / "gui" / "affixes"
 ENVIRONMENT_DIR = Path(__file__).resolve().parents[2] / "asset" / "gui" / "environments"
-LABELS = {"start": "开始", "affix": "首领词条", "environment": "投资环境", "restart": "重开", "keep": "保留开局"}
+LABELS = {"start": "开始", "affix": "首领词条", "environment": "投资环境",
+          "environment_select": "投资环境选择", "partner": "奇遇伙伴",
+          "character_candidate": "角色候选", "character_owned": "已拥有角色",
+          "equipment_candidate": "装备候选", "equipment_owned": "已获得装备",
+          "restart": "重开", "keep": "保留开局"}
+JUDGMENTS = frozenset(LABELS) - {"start", "restart", "keep"}
 
 
 def catalog():
@@ -38,7 +43,7 @@ def read_json(path):
 def exits(node):
     if node["kind"] == "start":
         return [("next", node["next"])]
-    if node["kind"] in ("affix", "environment"):
+    if node["kind"] in JUDGMENTS:
         return [(i, branch["next"]) for i, branch in enumerate(node["branches"])] + [
             ("otherwise", node["otherwise"])]
     return []
@@ -93,7 +98,7 @@ def validate(plan, names, *, ready=True):
             starts.append(node_id)
             if "next" not in node:
                 raise ValueError(f"开始节点 {node_id} 缺少出口")
-        if kind in ("affix", "environment"):
+        if kind in JUDGMENTS:
             branches = node.get("branches")
             if not isinstance(branches, list) or "otherwise" not in node:
                 raise ValueError(f"节点 {node_id} 需要条件列表和其他情况出口")
@@ -101,6 +106,7 @@ def validate(plan, names, *, ready=True):
                 if (not isinstance(branch, dict) or branch.get("mode") not in ("present", "absent")
                         or not isinstance(branch.get("target"), str) or not branch["target"].strip()
                         or (kind == "affix" and branch["target"] not in names)
+                        or (kind == "environment_select" and branch["mode"] != "present")
                         or "next" not in branch):
                     raise ValueError(f"节点 {node_id} 的第 {i} 条条件无效")
             if ready and not branches:
@@ -167,7 +173,7 @@ def evaluate(plan, sample, names):
     node_id = validate(plan, names)
     nodes = plan["nodes"]
     path = []
-    observations = sample if isinstance(sample, dict) and ("affix" in sample or "environment" in sample) else {"affix": sample}
+    observations = sample if isinstance(sample, dict) and any(key in sample for key in JUDGMENTS) else {"affix": sample}
     while True:
         node = nodes[node_id]
         step = {"node": node_id}
@@ -180,12 +186,15 @@ def evaluate(plan, sample, names):
             target = node["next"]
         else:
             # 防：不同阶段的样本不能互相证明目标未出现。
-            if kind not in observations:
+            observation_key = "environment" if kind == "environment_select" else kind
+            if observation_key not in observations:
                 return {"result": "uncertain", "message": f"缺少{LABELS[kind]}识别结果", "path": path}
             if kind == "affix":
-                found, complete = read_affixes(observations[kind], names)
+                found, complete = read_affixes(observations[observation_key], names)
+            elif kind in ("environment", "environment_select"):
+                found, complete = read_environment(observations[observation_key])
             else:
-                found, complete = read_environment(observations[kind])
+                found, complete = read_names(observations[observation_key], kind)
             for index, branch in enumerate(node["branches"]):
                 present = (branch["target"] if kind == "affix" else normalize(branch["target"])) in found
                 if not present and not complete:
@@ -195,7 +204,13 @@ def evaluate(plan, sample, names):
                     port, target = index, branch["next"]
                     break
             else:
+                if kind == "environment_select":
+                    # 防：当前候选未命中，但离线样本未确认刷新次数已用尽。
+                    if observations[observation_key].get("refresh_exhausted") is not True:
+                        return {"result": "uncertain", "message": "未命中目标，需刷新后继续判断", "path": path}
                 port, target = "otherwise", node["otherwise"]
+            if kind == "environment_select" and isinstance(port, int):
+                step["selection"] = branch["target"]
         step["exit"] = port
         node_id = target
 
@@ -208,3 +223,16 @@ def read_environment(sample):
         raise ValueError("投资环境样本需要 observed 字符串列表和 complete 布尔值")
     rows = [normalize(row) for row in sample["observed"]]
     return set(rows) - {""}, sample["complete"] and len(rows) == 3 and all(rows)
+
+
+def read_names(sample, kind):
+    # 防：离线样本漏读或空行不能证明目标不存在。
+    if (not isinstance(sample, dict) or not isinstance(sample.get("observed"), list)
+            or any(not isinstance(row, str) for row in sample["observed"])
+            or type(sample.get("complete")) is not bool):
+        raise ValueError(f"{LABELS[kind]}样本需要 observed 字符串列表和 complete 布尔值")
+    rows = [normalize(row) for row in sample["observed"]]
+    complete = sample["complete"] and all(rows)
+    if kind == "partner":
+        complete = complete and len(rows) == 1
+    return set(rows) - {""}, complete

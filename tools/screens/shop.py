@@ -156,7 +156,7 @@ def switch(session, target):
     return save(session, image, result, f"shop-{'open' if target == 'open' else 'close'}", clicked)
 
 
-def refresh(session):
+def refresh(session, expected_mode=None):
     image = session.preparation_frame()
     scene = session.preparation_scene(image)
     if scene["screen"] != "备战" or scene["shop"] != "open":
@@ -168,6 +168,10 @@ def refresh(session):
     if not complete(before):
         return save(session, image, {**scene, **before, "result": "uncertain", "needs_ai": True,
                                     "message": "刷新条件待确认"}, "refresh", False)
+    # 防：自动购买决定免费刷新后，按钮已变成付费刷新。
+    if expected_mode is not None and before["refresh_mode"] != expected_mode:
+        return save(session, image, {**scene, **before, "result": "uncertain", "needs_ai": True,
+                                    "message": "刷新模式已变化"}, "refresh", False)
     free = before["refresh_mode"] == "free"
     # 防：免费次数耗尽或金币不足。
     if (free and before["free_refreshes"] == 0) or (not free and before["gold"] < before["refresh_cost"]):
@@ -175,6 +179,10 @@ def refresh(session):
                                     "message": "免费次数或金币不足"}, "refresh", False)
     evidence = {"mode_used": before["refresh_mode"], "cost": before["refresh_cost"],
                 "gold_before": before["gold"], "free_refreshes_before": before["free_refreshes"]}
+    # 防：读取刷新条件期间用户停止服务，不再发送刷新输入。
+    if session.stopping:
+        return save(session, image, {**scene, **before, "result": "failed", "needs_ai": True,
+                                    "message": "服务正在停止"}, "refresh", False)
     try:
         # 防：刷新点击任务失败。
         if not session.controller.post_click(*REFRESH).wait().succeeded:

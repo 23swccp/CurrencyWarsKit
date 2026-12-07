@@ -65,7 +65,7 @@ def received(before, after):
     return False
 
 
-def buy(session, xp):
+def buy(session, xp, expected=None):
     reader = session.preparation_reader()
     image = session.preparation_frame()
     scene = session.preparation_scene(image)
@@ -91,9 +91,15 @@ def buy(session, xp):
         return finish("failed", "购买经验要求商店收起的备战画面")
 
     numbers = read(reader, image)
+    # 防：自动升级判断后金币、等级、经验或人口变化，旧决策不再适用。
+    if expected is not None and any(numbers[key] != value for key, value in expected.items()):
+        return finish("uncertain", "购买经验前局势发生变化，自动升级待确认")
     count = xp // XP
     tasker = None
     while confirmed < count:
+        # 防：服务停止后不再发送下一笔购买输入。
+        if session.stopping:
+            return finish("failed", "服务正在停止，已确认的经验购买已保留")
         exp = numbers["experience"]
         # 防：购前金币、等级或经验漏读。
         if None in (numbers["gold"], numbers["level"], exp["current"], exp["required"]):
@@ -106,6 +112,9 @@ def buy(session, xp):
         if tasker is None:
             tasker = purchase_tasker(session.controller)
 
+        # 防：加载识别资源期间收到停止请求，不再发送购买输入。
+        if session.stopping:
+            return finish("failed", "服务正在停止，已确认的经验购买已保留")
         before = numbers
         pending = True
         try:

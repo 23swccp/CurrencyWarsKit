@@ -171,10 +171,13 @@ class StrategyOperation:
 
         return self.wait(following, "投资策略确认后的界面待核对")
 
-    def execute(self, action="read", option=None, image=None):
+    def execute(self, action="read", option=None, image=None, expected=None):
         try:
             result = self.observe(image)
             if result["result"] == "success" and action in {"refresh", "choose"}:
+                # 防：自动决策后投资策略选项发生变化。
+                if action == "choose" and expected is not None and result["options"][option - 1] != expected:
+                    return {**result, "result": "uncertain", "message": "投资策略选项已变化，请重新判断"}
                 result = self.refresh(option, result) if action == "refresh" else self.choose(option)
         except ERRORS as error:
             if not self.clicked:

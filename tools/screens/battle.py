@@ -314,7 +314,7 @@ def start(session, reader):
         raise InputUncertain(f"出战后保存截图出错：{type(error).__name__}: {error}") from error
 
 
-def finish(session, reader, image):
+def finish(session, reader, image, stop_at_entry=False):
     before = session.save_image(image)
     details = settlement_details(image, session.preparation_reader())
     reader.settlement_receipt(before["screenshot"], details["outcome"], details["health"])
@@ -323,7 +323,7 @@ def finish(session, reader, image):
         if not session.controller.post_click(*CONTINUE_BUTTON).wait().succeeded:
             raise InputUncertain("继续挑战点击结果待核对")
         reader.end_battle()
-        result = session.enter_preparation(delay=PREPARATION_DELAY)
+        result = session.enter_preparation(delay=PREPARATION_DELAY, stop_at_entry=stop_at_entry)
     except ERRORS as error:
         result = {**before, **uncertain(error, "继续挑战后出错，附点击前结算截图")}
     result = {**result, "action": "continue-battle"}

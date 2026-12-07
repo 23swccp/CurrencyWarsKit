@@ -72,7 +72,7 @@ def purchase(controller, image, center):
     return {"succeeded": job.succeeded, "clicked": clicked, "nodes": nodes}
 
 
-def buy(session, slot):
+def buy(session, slot, expected_name=None):
     reader = session.preparation_reader()
     image = session.preparation_frame()
     scene = session.preparation_scene(image)
@@ -92,6 +92,9 @@ def buy(session, slot):
     # 防：售空格、非角色商品或名称漏读。
     if slot in cards["shop_empty_slots"] or slot in cards["shop_goods"] or not evidence["name"]:
         return rejected("failed", "目标槽未确认角色")
+    # 防：自动策略选定商品后，当前槽位的角色已经变化。
+    if expected_name is not None and evidence["name"] != expected_name:
+        return rejected("failed", f"目标角色已变化：期望 {expected_name}，当前 {evidence['name']}")
     # 防：实际售价或购前金币漏读；免费购买规则待确认。
     if evidence["price"] is None or evidence["price"] <= 0 or evidence["gold_before"] is None:
         return rejected("uncertain", "售价或金币待确认")

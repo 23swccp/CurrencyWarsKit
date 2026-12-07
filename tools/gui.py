@@ -1,13 +1,12 @@
 """货币战争刷开局桌面界面。"""
 import json
 import logging
-import os
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import QPointF, Qt, QProcess, QProcessEnvironment, QRectF
+from PySide6.QtCore import QPointF, Qt, QProcess, QRectF
 from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPen, QPixmap, QPolygonF
-from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QFormLayout,
+from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFormLayout,
                                QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
                                QLineEdit, QMainWindow, QMessageBox, QPushButton,
                                QScrollArea, QSpinBox, QVBoxLayout, QWidget)
@@ -83,26 +82,15 @@ class SettingsDialog(QDialog):
         self.setMinimumWidth(520)
         self.parent_window = parent
         form = QFormLayout(self)
-        self.sra = QLineEdit(parent.sra_root)
-        self.username = QLineEdit(parent.username)
-        self.strategy = QLineEdit(parent.strategy)
         self.environment = QLineEdit(parent.environment)
         self.windows = QComboBox()
         self.windows.setMinimumWidth(320)
         self.refresh = QPushButton("刷新窗口")
         self.refresh.clicked.connect(parent.refresh_windows)
-        self.browse = QPushButton("选择目录")
-        self.browse.clicked.connect(self.choose_directory)
-        path = QHBoxLayout()
-        path.addWidget(self.sra)
-        path.addWidget(self.browse)
         window = QHBoxLayout()
         window.addWidget(self.windows)
         window.addWidget(self.refresh)
-        form.addRow("SRA 目录", path)
         form.addRow("游戏窗口", window)
-        form.addRow("开拓者名称", self.username)
-        form.addRow("阵容攻略", self.strategy)
         form.addRow("投资环境", self.environment)
         connect = QPushButton("连接服务")
         connect.clicked.connect(self.connect_service)
@@ -110,11 +98,6 @@ class SettingsDialog(QDialog):
         done = QPushButton("完成")
         done.clicked.connect(self.accept)
         form.addRow(done)
-
-    def choose_directory(self):
-        path = QFileDialog.getExistingDirectory(self, "选择 SRA 完整包目录", self.sra.text())
-        if path:
-            self.sra.setText(path)
 
     def connect_service(self):
         # 防：没有选择窗口时不能启动游戏服务。
@@ -125,9 +108,6 @@ class SettingsDialog(QDialog):
         self.parent_window.connect_service(self.windows.currentData())
 
     def save_fields(self):
-        self.parent_window.sra_root = self.sra.text().strip()
-        self.parent_window.username = self.username.text().strip()
-        self.parent_window.strategy = self.strategy.text().strip()
         self.parent_window.environment = self.environment.text().strip()
 
     def accept(self):
@@ -147,9 +127,6 @@ class Window(QMainWindow):
         self.setWindowIcon(QIcon(self.logo))
         self.resize(1280, 800)
         self.setMinimumSize(1160, 700)
-        self.sra_root = os.environ.get("CW_SRA_ROOT", "")
-        self.username = ""
-        self.strategy = "template"
         self.environment = ""
         self.processes = {}
         self.dialog = None
@@ -184,7 +161,7 @@ class Window(QMainWindow):
         self.status.setObjectName("status")
         top.addWidget(self.status)
         quick = QPushButton("快捷刷局")
-        quick.setToolTip("使用 SRA 条件刷局；不执行当前节点方案")
+        quick.setToolTip("使用下方条件刷局；不执行当前节点方案")
         quick.clicked.connect(self.show_quick_reroll)
         top.addWidget(quick)
         self.settings = QPushButton("连接与设置")
@@ -219,10 +196,10 @@ class Window(QMainWindow):
         edit_menu.aboutToShow.connect(update_edit_menu)
 
         self.quick_dialog = QDialog(self)
-        self.quick_dialog.setWindowTitle("快捷刷局 · SRA 条件")
+        self.quick_dialog.setWindowTitle("快捷刷局 · 条件")
         self.quick_dialog.resize(1100, 750)
         quick_layout = QVBoxLayout(self.quick_dialog)
-        quick_layout.addWidget(QLabel("快捷刷局使用下方条件，不执行当前节点方案。"))
+        quick_layout.addWidget(QLabel("快捷刷局使用下方条件，不执行当前节点方案；词条缺席无法确认时停在现场。"))
         heading = QHBoxLayout()
         label = QLabel("首领词条")
         label.setObjectName("section")
@@ -245,6 +222,24 @@ class Window(QMainWindow):
         self.grid.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         scroll.setWidget(content)
         quick_layout.addWidget(scroll, 1)
+        targets = QHBoxLayout()
+        targets.addWidget(QLabel("目标角色"))
+        self.character = QComboBox()
+        from game.traits import roster
+        self.character.addItem("不指定", "")
+        for name in sorted(roster()[0]):
+            self.character.addItem(name, name)
+        targets.addWidget(self.character)
+        targets.addWidget(QLabel("购买数量"))
+        self.quantity = QSpinBox()
+        self.quantity.setRange(1, 99)
+        targets.addWidget(self.quantity)
+        targets.addWidget(QLabel("刷新上限（含付费）"))
+        self.refresh_limit = QSpinBox()
+        self.refresh_limit.setRange(0, 999)
+        targets.addWidget(self.refresh_limit)
+        targets.addStretch()
+        quick_layout.addLayout(targets)
         bottom = QFrame()
         bottom.setObjectName("bottom")
         bar = QHBoxLayout(bottom)
@@ -333,9 +328,9 @@ class Window(QMainWindow):
             QMessageBox.warning(self, "保存词条失败", f"{type(error).__name__}: {error}")
 
     def add_card(self):
-        expression, accepted = QInputDialog.getText(self, "添加词条", "SRA 词条表达式")
+        expression, accepted = QInputDialog.getText(self, "添加词条", "词条正则表达式")
         expression = expression.strip()
-        # 防：空排除表达式会在 SRA 中匹配所有词缀；空格会分成多个表达式。
+        # 防：空排除表达式会匹配所有词缀；空格会分成多个表达式。
         if accepted and expression:
             if expression in {"!", "！"} or any(char.isspace() for char in expression):
                 QMessageBox.warning(self, "添加词条", "请填写一个非空词条表达式")
@@ -345,7 +340,7 @@ class Window(QMainWindow):
 
     def load_catalog(self):
         entries = catalog()
-        # SRA 匹配前会去掉中点等字符；包含其他词缀的短名称须保留完整匹配。
+        # 匹配前去掉中点等字符；包含其他词缀的短名称须保留完整匹配。
         names = [entry["name"].strip().replace("·", "").replace("•", "").replace("?", "").replace(" ", "")
                  for entry in entries]
         for entry, name in zip(entries, names):
@@ -395,13 +390,11 @@ class Window(QMainWindow):
             self.save_cards()
 
     def start_reroll(self):
-        # 防：CLI 要求开拓者名称非空。
-        if not self.username:
-            QMessageBox.warning(self, "开始刷取", "请先在连接与设置中填写开拓者名称")
-            return
-        args = ["reroll", "--username", self.username, "--until-node", self.node.currentText(),
-                "--min-hp", str(self.minimum.value()), "--attempts", str(self.attempts.value()),
-                "--strategy", self.strategy]
+        args = ["native-reroll", "--until-node", self.node.currentText(),
+                "--min-hp", str(self.minimum.value()), "--attempts", str(self.attempts.value())]
+        if self.character.currentData():
+            args.extend(["--character", self.character.currentData(), "--quantity", str(self.quantity.value()),
+                         "--refresh-limit", str(self.refresh_limit.value())])
         expressions = [card.token() for card in self.cards if card.isChecked()]
         if expressions:
             args.append("--affix=" + " ".join(expressions))
@@ -418,10 +411,6 @@ class Window(QMainWindow):
             self.stop_button.setEnabled(False)
             self.start_button.setEnabled(False)
         process = QProcess(self)
-        environment = QProcessEnvironment.systemEnvironment()
-        if action == "start":
-            environment.insert("CW_SRA_ROOT", self.sra_root)
-        process.setProcessEnvironment(environment)
         process.setProgram(sys.executable)
         process.setArguments([str(CLI), *args])
         process.finished.connect(lambda code, status, name=action: self.finished(name, code))
@@ -471,7 +460,10 @@ class Window(QMainWindow):
             self.status.setText("操作未完成")
             QMessageBox.warning(self, "操作未完成", result.get("message", json.dumps(result, ensure_ascii=False)))
             return
-        if action == "reroll":
+        if action in {"opening-partner", "opening-affix", "opening-judge"}:
+            self.status.setText("节点判断完成")
+            QMessageBox.information(self, "节点判断", result["message"])
+        elif action == "reroll":
             self.status.setText("刷取完成")
             QMessageBox.information(self, "刷取完成", result.get("message", "已完成"))
         else:

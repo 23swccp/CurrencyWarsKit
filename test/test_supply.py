@@ -148,6 +148,13 @@ class SupplyOperationTests(unittest.TestCase):
         self.session.save_image.assert_called_once_with("frame")
         self.session.controller.post_click.assert_not_called()
 
+    def test_changed_expected_option_stops_before_click(self):
+        expected = {**observation()["options"][0], "character": "那刻夏"}
+        result = self.op.execute("choose", 1, expected=expected)
+        self.assertEqual(result["result"], "uncertain")
+        self.assertIn("选项已变化", result["message"])
+        self.session.controller.post_click.assert_not_called()
+
     def test_absent_zero_and_unknown_refresh_send_no_input(self):
         for result, expected in ((observation(False), "failed"), (observation(refreshes=0), "failed"),
                                  (observation(refreshes=None), "uncertain")):

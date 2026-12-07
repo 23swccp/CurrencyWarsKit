@@ -66,6 +66,13 @@ class TeaBreakTests(TestCase):
         self.assertEqual(battle["button_text"], "幕后茶歇")
         self.assertEqual(session.controller.clicks, [])
 
+    def test_preparation_can_preserve_saved_entry_for_checkpoint(self):
+        session = self.session("entry")
+        result = session.enter_preparation(stop_at_entry=True)
+        self.assertEqual((result["screen"], result["stage"], result["node"], result["health"]),
+                         ("幕后茶歇", "entry", "2-6", 100), result)
+        self.assertEqual(session.controller.clicks, [])
+
     def test_open_dialogue_confirm_reward_and_resume_replay(self):
         session = self.session("entry", (
             ("menu",), ("dialogue-1",), ("dialogue-2",), ("dialogue-3",), ("commissions",),
@@ -104,6 +111,27 @@ class TeaBreakTests(TestCase):
         result = ROUTES["/tea-break-commission"](session, {"option": 1})
         self.assertEqual((result["result"], result["stage"], result["selected"]), ("uncertain", "commission", 2))
         self.assertEqual(session.controller.clicks, [])
+
+    def test_changed_expected_menu_option_does_not_click(self):
+        session = self.session("menu")
+        result = session.tea_break_action("choose", 1, expected={"slot": 1, "title": "其他"})
+        self.assertEqual(result["result"], "uncertain")
+        self.assertIn("选项已变化", result["message"])
+        self.assertEqual(session.controller.clicks, [])
+
+    def test_auto_choice_replays_menu_commission_and_stops_at_next_node(self):
+        from flow.auto_choice import resolve
+
+        session = self.session("menu", (
+            ("dialogue-1",), ("dialogue-2",), ("dialogue-3",), ("commissions",),
+            ("selected",), ("reward",), ("settlement",) * 4 + ("arrival", "arrival", "boss"), ("board",),
+        ))
+        menu = ROUTES["/observe"](session, {})
+        next_scene = {"result": "success", "screen": "备战", "node": "2-7"}
+        with patch.object(session, "enter_preparation", return_value=next_scene) as prepare:
+            result = resolve(session, menu, stop_at_entry=True)
+        self.assertEqual((result["result"], result["node"]), ("success", "2-7"), result)
+        self.assertTrue(prepare.call_args.kwargs["stop_at_entry"])
 
     def test_advance_on_commission_waits_for_choice(self):
         from screens.tea_break import TeaBreak

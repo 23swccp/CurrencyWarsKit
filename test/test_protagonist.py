@@ -151,6 +151,19 @@ class ProtagonistOperationTests(unittest.TestCase):
         self.session.controller.post_click.assert_not_called()
         self.session.controller.post_swipe.assert_not_called()
 
+    def test_changed_expected_character_stops_before_drag(self):
+        result = self.operation.execute("character", slot="front_1", expected="那刻夏")
+        self.assertEqual(result["result"], "uncertain")
+        self.assertIn("候选已变化", result["message"])
+        self.session.controller.post_swipe.assert_not_called()
+
+    def test_changed_expected_aura_stops_before_click(self):
+        self.reader.read.return_value = observation(character="云璃")
+        result = self.operation.execute("aura", option=1, expected={"name": "逐日"})
+        self.assertEqual(result["result"], "uncertain")
+        self.assertIn("光环已变化", result["message"])
+        self.session.controller.post_click.assert_not_called()
+
     def test_read_entry_preserves_readonly_behavior(self):
         self.reader.stage.return_value = "entry"
         self.assertEqual(self.operation.execute()["stage"], "entry")

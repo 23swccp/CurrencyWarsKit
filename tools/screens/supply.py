@@ -181,13 +181,16 @@ class SupplyOperation:
             return None
         return self.wait(following, "补给确认后的界面待核对")
 
-    def execute(self, action="read", option=None, image=None):
+    def execute(self, action="read", option=None, image=None, expected=None):
         try:
             result = self.observe(image)
             if result["result"] == "success":
                 if action == "refresh":
                     result = self.refresh(result)
                 elif action == "choose":
+                    # 防：自动决策后补给槽的角色或装备发生变化。
+                    if expected is not None and result["options"][option - 1] != expected:
+                        return {**result, "result": "uncertain", "message": "补给选项已变化，请重新判断"}
                     result = self.choose(option, result)
         except ERRORS as error:
             # 防：输入已经发出后出错，实际游戏结果只能交回核对。

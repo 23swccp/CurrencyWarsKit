@@ -88,6 +88,13 @@ class OperationTests(TestCase):
         self.assertEqual(result['refreshes_left'], 0)
         self.session.controller.post_click.assert_called_once_with(672, 900)
 
+    def test_changed_expected_option_stops_before_click(self):
+        expected = {**observation()["options"][0], "difficulty": 3}
+        result = self.op.execute("choose", 1, expected=expected)
+        self.assertEqual(result["result"], "uncertain")
+        self.assertIn("选项已变化", result["message"])
+        self.session.controller.post_click.assert_not_called()
+
     def test_refresh_unknown_or_zero_never_clicks(self):
         for value in (None, 0):
             before = observation(); before['refreshes_left'] = value

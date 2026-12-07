@@ -25,6 +25,41 @@ class SessionTests(unittest.TestCase):
     def setUp(self):
         self.session = service.Session(1, "framepool")
 
+    def test_navigate_forwards_boss_stop(self):
+        with patch("flow.navigation.Navigator") as navigator:
+            navigator.return_value.run.return_value = {"result": "success", "screen": "首领信息"}
+            result = service.navigate(self.session, {"stop_at_boss": True})
+        self.assertEqual(result["screen"], "首领信息")
+        navigator.return_value.run.assert_called_once_with(stop_at_boss=True)
+
+    def test_opening_judge_logs_unknown_state(self):
+        self.session.observe = Mock(return_value={"screen": "其他", "screenshot": "test.png"})
+        with self.assertLogs("cw", level="WARNING") as logs:
+            result = service.opening_judge(self.session, {"kind": "character_candidate", "branches": [
+                {"mode": "present", "target": "角色"}]})
+        self.assertEqual(result["result"], "uncertain")
+        self.assertIn("opening-judge", logs.output[0])
+        self.assertIn("补给界面", logs.output[0])
+
+    def test_opening_affix_logs_uncertain(self):
+        branches = [{"mode": "present", "target": "后台熄火"}]
+        with patch("flow.navigation.Navigator") as navigator, self.assertLogs("cw", level="WARNING") as logs:
+            navigator.return_value.read_affixes.return_value = {"result": "uncertain", "message": "词条未完整识别"}
+            result = service.opening_affix(self.session, {"branches": branches})
+        self.assertEqual(result["result"], "uncertain")
+        navigator.return_value.read_affixes.assert_called_once_with(branches)
+        self.assertIn("opening-affix", logs.output[0])
+        self.assertIn("词条未完整识别", logs.output[0])
+
+    def test_environment_priority_uncertain_is_logged(self):
+        with patch("flow.navigation.Navigator") as navigator, self.assertLogs("cw", level="WARNING") as logs:
+            navigator.return_value.run.return_value = {"result": "uncertain", "message": "候选名称未读全"}
+            result = service.environment_priority(self.session, {"targets": ["蓝海"]})
+        self.assertEqual(result["result"], "uncertain")
+        navigator.return_value.run.assert_called_once_with(targets=["蓝海"])
+        self.assertIn("environment-priority", logs.output[0])
+        self.assertIn("候选名称未读全", logs.output[0])
+
     def test_successful_captures_use_sequential_filenames(self):
         from numpy import zeros
 
@@ -127,14 +162,14 @@ class HttpTests(unittest.TestCase):
 
     def test_every_cli_command_has_a_route(self):
         commands = {"status", "battle-result", "stop", "resync", "screenshot", "navigate", "observe",
-                    "prepare", "overlay", "rewards", "reroll"}
+                    "prepare", "overlay", "rewards", "reroll", "native-reroll", "opening-partner", "opening-affix", "opening-judge"}
         actions = {"click", "drag", "press", "move", "collect", "start-battle", "continue-battle",
-                   "environment", "strategy-refresh", "strategy-choose", "protagonist-open",
+                   "environment", "environment-priority", "strategy-refresh", "strategy-choose", "protagonist-open",
                    "protagonist-character", "protagonist-aura", "protagonist-refresh",
                    "protagonist-confirm", "sell", "shop-open", "shop-close", "refresh", "supply-refresh", "supply-choose",
                    "encounter-refresh", "encounter-choose", "armament-open", "armament-choose", "armament-priority", "buy-experience",
                    "trail-shop-open", "trail-shop-buy", "trail-shop-close", "double-dragons",
-                   "tea-break-choose", "tea-break-commission", "special-use", "special-choose", "buy", "settle"}
+                   "tea-break-choose", "tea-break-commission", "special-use", "special-choose", "buy", "settle", "withdraw", "auto-lineup", "auto-shop", "auto-round", "auto-advance"}
         self.assertEqual({path[1:] for path in service.ROUTES} | {"stop"}, commands | actions)
 
     def test_busy_requests_do_not_capture(self):
@@ -450,6 +485,84 @@ class HttpTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_native_reroll_command_sends_options(self):
+        with patch.object(sys, "argv", ["cw", "native-reroll", "--until-node", "2-3", "--affix", "后台"]), \
+                patch.object(service, "INFO", Mock()), patch("cw.output"), \
+                patch("service.request", return_value={"result": "success"}) as request:
+            self.assertEqual(cw.main(), 0)
+        request.assert_called_once_with("native-reroll", data={"node": "2-3", "affix": "后台", "environment": "",
+                                                               "minimum": 0, "attempts": 1})
+
+    def test_reroll_command_uses_same_native_options(self):
+        with patch.object(sys, "argv", ["cw", "reroll", "--until-node", "2-3", "--affix", "后台"]), \
+                patch.object(service, "INFO", Mock()), patch("cw.output"), \
+                patch("service.request", return_value={"result": "success"}) as request:
+            self.assertEqual(cw.main(), 0)
+        request.assert_called_once_with("reroll", data={"node": "2-3", "affix": "后台", "environment": "",
+                                                       "minimum": 0, "attempts": 1})
+
+    def test_both_reroll_commands_reject_invalid_conditions_before_request(self):
+        for command in ("reroll", "native-reroll"):
+            for arguments in (("--affix", "["), ("--affix", "!"), ("--environment", "??蓝海"),
+                              ("--attempts", "0"), ("--min-hp", "-1"),
+                              ("--username", "玩家"), ("--strategy", "template")):
+                with self.subTest(command=command, arguments=arguments), \
+                        patch.object(sys, "argv", ["cw", command, "--until-node", "2-3", *arguments]), \
+                        patch("sys.stderr"), patch("service.request") as request, self.assertRaises(SystemExit) as error:
+                    cw.main()
+                self.assertEqual(error.exception.code, 2)
+                request.assert_not_called()
+
+    def test_reroll_validation_strips_only_the_exclusion_prefix(self):
+        with patch.object(sys, "argv", ["cw", "reroll", "--until-node", "2-3", "--affix", "!!"]), \
+                patch.object(service, "INFO", Mock()), patch("cw.output"), \
+                patch("service.request", return_value={"result": "success"}) as request:
+            self.assertEqual(cw.main(), 0)
+        self.assertEqual(request.call_args.kwargs["data"]["affix"], "!!")
+
+    def test_auto_advance_command_sends_intent(self):
+        with patch.object(sys, "argv", ["cw", "act", "auto-advance"]), \
+                patch.object(service, "INFO", Mock()), patch("cw.output"), \
+                patch("service.request", return_value={"result": "success"}) as request:
+            self.assertEqual(cw.main(), 0)
+        request.assert_called_once_with("auto-advance", data={})
+
+    def test_auto_round_command_sends_intent(self):
+        with patch.object(sys, "argv", ["cw", "act", "auto-round"]), \
+                patch.object(service, "INFO", Mock()), patch("cw.output"), \
+                patch("service.request", return_value={"result": "success"}) as request:
+            self.assertEqual(cw.main(), 0)
+        request.assert_called_once_with("auto-round", data={})
+
+    def test_auto_shop_command_sends_intent(self):
+        with patch.object(sys, "argv", ["cw", "act", "auto-shop"]), \
+                patch.object(service, "INFO", Mock()), patch("cw.output"), \
+                patch("service.request", return_value={"result": "success"}) as request:
+            self.assertEqual(cw.main(), 0)
+        request.assert_called_once_with("auto-shop", data={})
+
+    def test_auto_lineup_command_sends_intent(self):
+        with patch.object(sys, "argv", ["cw", "act", "auto-lineup"]), \
+                patch.object(service, "INFO", Mock()), patch("cw.output"), \
+                patch("service.request", return_value={"result": "success"}) as request:
+            self.assertEqual(cw.main(), 0)
+        request.assert_called_once_with("auto-lineup", data={})
+
+    def test_withdraw_command_sends_intent(self):
+        with patch.object(sys, "argv", ["cw", "act", "withdraw"]), \
+                patch.object(service, "INFO", Mock()), patch("cw.output"), \
+                patch("service.request", return_value={"result": "success"}) as request:
+            self.assertEqual(cw.main(), 0)
+        request.assert_called_once_with("withdraw", data={})
+
+    def test_affix_command_forwards_conditions(self):
+        branch = {"mode": "present", "target": "后台熄火"}
+        with patch.object(sys, "argv", ["cw", "opening-affix", "--branch", json.dumps(branch)]), \
+                patch.object(service, "INFO", Mock()), patch("cw.output"), \
+                patch("service.request", return_value={"result": "success"}) as request:
+            self.assertEqual(cw.main(), 0)
+        request.assert_called_once_with("opening-affix", data={"branches": [branch]})
+
     def test_supply_commands_send_intent_and_option(self):
         for argv, command, kwargs in ((["act", "supply", "--option", "4"], "supply-choose", {"data": {"option": 4}}),
                                       (["act", "supply-refresh"], "supply-refresh", {"data": {}})):

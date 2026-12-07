@@ -41,22 +41,31 @@ def main():
     start.add_argument("--method", choices=["framepool", "screendc", "printwindow"],
                        default="framepool", help="截图方式；默认 framepool，不自动切换")
     commands.add_parser("screenshot", help="截图到 .runtime/screenshots，返回编号后的文件路径")
-    commands.add_parser("navigate", help="进入标准博弈，复位最高职级并开始对局")
+    navigate = commands.add_parser("navigate", help="进入标准博弈，复位最高职级并开始对局")
+    navigate.add_argument("--stop-at-boss", action="store_true", help="停在首领信息页")
     from game.nodes import ROUTES
-    reroll = commands.add_parser("reroll", help="按开局条件重开，推进到指定备战页")
-    reroll.add_argument("--until-node", dest="node", required=True,
+    native = commands.add_parser("reroll", aliases=["native-reroll"], help="使用本项目操作刷局至指定备战页")
+    native.add_argument("--until-node", dest="node", required=True,
                         choices=[f"{p}-{i}" for p, route in ROUTES.items() for i in range(1, len(route)+1)])
-    reroll.add_argument("--username", required=True, help="游戏内开拓者名称")
-    reroll.add_argument("--affix", default="", help="SRA 首领词条表达式，如 !熄火")
-    reroll.add_argument("--environment", default="", help="SRA 投资环境表达式")
-    reroll.add_argument("--strategy", default="template", help="SRA 阵容攻略名")
-    reroll.add_argument("--min-hp", dest="minimum", type=int, default=0)
-    reroll.add_argument("--attempts", type=int, default=1, help="最多尝试局数")
+    native.add_argument("--affix", default="", help="词条正则表达式，多个以空格分隔，! 表示排除")
+    native.add_argument("--environment", default="", help="投资环境正则，? 前缀表示可选")
+    native.add_argument("--min-hp", dest="minimum", type=int, default=0)
+    native.add_argument("--attempts", type=int, default=1, help="最多尝试局数")
+    native.add_argument("--character", default="", help="需要购买的目标角色")
+    native.add_argument("--quantity", type=int, default=1, help="每局需要成功购买的数量")
+    native.add_argument("--refresh-limit", type=int, default=0, help="每局商店刷新次数上限")
     opening = commands.add_parser("opening-check", help="离线校验节点式开局方案，可用样本演练")
     opening.add_argument("plan", help="方案 JSON 文件")
     opening.add_argument("--sample", help="词条识别样本 JSON 文件")
     opening_read = commands.add_parser("opening-read", help="离线读取首领截图中的奇遇伙伴")
     opening_read.add_argument("image", help="1920×1080 首领信息截图")
+    partner = commands.add_parser("opening-partner", help="按条件只读判断当前首领信息页的伙伴")
+    partner.add_argument("--branch", action="append", required=True, help="JSON 条件，含 mode 和 target")
+    affix = commands.add_parser("opening-affix", help="按条件只读判断当前首领词条")
+    affix.add_argument("--branch", action="append", required=True, help="JSON 条件，含 mode 和 target")
+    judge = commands.add_parser("opening-judge", help="按条件只读判断当前角色或装备")
+    judge.add_argument("--kind", required=True, choices=("character_candidate", "character_owned", "equipment_candidate", "equipment_owned"))
+    judge.add_argument("--branch", action="append", required=True, help="JSON 条件，含 mode 和 target")
     commands.add_parser("observe", help="只读识别当前界面并返回局势")
     commands.add_parser("prepare", help="进入备战流程，收奖励并返回观察")
     commands.add_parser("rewards", help="读取最近一次后台补领结果")
@@ -65,6 +74,11 @@ def main():
     act = commands.add_parser("act", help="执行基础输入")
     actions = act.add_subparsers(dest="action", required=True)
     actions.add_parser("collect", help="按住鼠标沿右侧奖励区遍历一轮并截图")
+    actions.add_parser("withdraw", help="从备战页放弃对局并返回首页")
+    actions.add_parser("auto-lineup", help="按角色站位填充空上阵位")
+    actions.add_parser("auto-shop", help="购买阵容目标并使用免费刷新")
+    actions.add_parser("auto-round", help="自动备战并开始一场战斗")
+    actions.add_parser("auto-advance", help="自动备战并推进到下一次备战")
     actions.add_parser("shop-open", help="打开商店并确认布局")
     actions.add_parser("shop-close", help="收起商店并确认布局")
     buy = actions.add_parser("buy", help="购买一个商店角色并核对成交")
@@ -127,6 +141,8 @@ def main():
     move.add_argument("--to", dest="target", required=True, help="目标槽位，如 front_1")
     environment = actions.add_parser("environment", help="选择投资环境并点击确认")
     environment.add_argument("--option", type=int, choices=(1, 2, 3), required=True, help="从左到右的选项编号")
+    environment_priority = actions.add_parser("environment-priority", help="按目标顺序选择当前投资环境")
+    environment_priority.add_argument("--target", dest="targets", action="append", required=True, help="环境名称，可重复，按优先顺序排列")
     for name, help_text in (("strategy", "选择投资策略并确认"), ("strategy-refresh", "刷新指定投资策略一次")):
         strategy = actions.add_parser(name, help=help_text)
         strategy.add_argument("--option", type=int, choices=(1, 2, 3), required=True, help="从左到右的选项编号")
@@ -137,8 +153,36 @@ def main():
     # 防：出售槽位重复，批量时会在同一格重复拖动。
     if args.command == "act" and args.action == "sell" and len(set(args.source)) != len(args.source):
         sell.error("出售槽位不能重复")
-    if args.command == "reroll" and (args.attempts < 1 or args.minimum < 0 or not args.username.strip()):
-        reroll.error("尝试局数须为正整数，最低生命值须非负，开拓者名称不能为空")
+    if args.command == "act" and args.action == "environment-priority" and any(not value.strip() for value in args.targets):
+        environment_priority.error("环境名称不能为空")
+    if args.command in {"reroll", "native-reroll"}:
+        import re
+        from flow.opening_rules import normalize
+        if args.attempts < 1 or args.minimum < 0:
+            native.error("尝试局数须为正整数，最低生命值须非负")
+        from game.traits import roster
+        # 防：目标来自用户输入，名称不在角色资料中时无法识别购买。
+        if (args.character and args.character not in roster()[0]) or args.quantity < 1 or args.refresh_limit < 0:
+            native.error("目标角色须为已收录角色，购买数量须为正数，刷新次数须非负")
+        for expression, prefixes in ((args.affix, "!！"), (args.environment, "?？")):
+            for token in expression.split():
+                pattern = normalize(token[1:] if token.startswith(tuple(prefixes)) else token)
+                # 防：命令行中的空表达式或无效正则不能用于选择游戏动作。
+                if not pattern:
+                    native.error("筛选表达式不能为空")
+                try:
+                    re.compile(pattern)
+                except re.error as error:
+                    native.error(f"筛选表达式无效：{error}")
+    if args.command in ("opening-partner", "opening-affix", "opening-judge"):
+        # 防：条件来自命令行文本，必须是可用的伙伴条件。
+        try:
+            args.branches = [json.loads(value) for value in args.branch]
+        except json.JSONDecodeError:
+            parser.error("条件必须是 JSON 对象")
+        if any(not isinstance(value, dict) or value.get("mode") not in ("present", "absent")
+               or not isinstance(value.get("target"), str) or not value["target"].strip() for value in args.branches):
+            parser.error("条件需要 present/absent 模式和非空名称")
     if args.command == "version":
         data = {"result": "success", "version": VERSION}
     elif args.command == "echo":
@@ -205,13 +249,22 @@ def main():
                     raise RuntimeError("服务未启动；请先运行 start --hwnd 窗口句柄")
                 if args.command == "overlay":
                     data = service.request("overlay", data={"enabled": args.state == "on"})
-                elif args.command == "reroll":
-                    data = service.request("reroll", data={key: value for key, value in vars(args).items()
-                                                           if key != "command"})
+                elif args.command == "opening-judge":
+                    data = service.request("opening-judge", data={"kind": args.kind, "branches": args.branches})
+                elif args.command == "opening-partner":
+                    data = service.request("opening-partner", data={"branches": args.branches})
+                elif args.command == "opening-affix":
+                    data = service.request("opening-affix", data={"branches": args.branches})
+                elif args.command == "navigate":
+                    data = service.request("navigate", data={"stop_at_boss": args.stop_at_boss})
+                elif args.command in {"reroll", "native-reroll"}:
+                    data = service.request(args.command, data={key: value for key, value in vars(args).items()
+                                                             if key != "command"})
                 elif args.command == "act":
                     fields = {"click": ("x", "y"), "drag": ("from_x", "from_y", "to_x", "to_y", "duration"),
                               "press": ("key",), "move": ("source", "target"), "environment": ("option",),
-                              "strategy": ("option",), "strategy-refresh": ("option",), "collect": (),
+                              "environment-priority": ("targets",),
+                              "strategy": ("option",), "strategy-refresh": ("option",), "collect": (), "withdraw": (), "auto-lineup": (), "auto-shop": (), "auto-round": (), "auto-advance": (),
                               "supply": ("option",), "supply-refresh": (), "encounter": ("option",),
                               "encounter-refresh": (), "tea-break-choose": ("option",),
                               "tea-break-commission": ("option",),

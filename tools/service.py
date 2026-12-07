@@ -112,7 +112,6 @@ class Session:
         self.battle_monitor = None
         self.overlay = None
         self.overlay_error = None
-        self.reroll_process = None
         self.collector = None
 
     def connect(self):
@@ -282,9 +281,9 @@ class Session:
         from screens import special_items
         return getattr(special_items, action)(self, *args)
 
-    def buy_character(self, slot):
+    def buy_character(self, slot, expected_name=None):
         from screens.buy import buy
-        return buy(self, slot)
+        return buy(self, slot, expected_name)
 
     def sell_character(self, sources):
         from screens.sell import sell_many
@@ -331,10 +330,10 @@ class Session:
         return switch(self, target)
 
 
-    def refresh_shop(self):
+    def refresh_shop(self, expected_mode=None):
         from screens.shop import refresh
 
-        return refresh(self)
+        return refresh(self, expected_mode=expected_mode)
 
     def observe_rewards(self):
         with self.metadata_lock:
@@ -348,11 +347,11 @@ class Session:
         return observe(self)
 
 
-    def investment_strategy(self, action="read", option=None, image=None):
+    def investment_strategy(self, action="read", option=None, image=None, expected=None):
         from screens.strategy import StrategyOperation
 
         operation = StrategyOperation(self, self.strategy_reader())
-        result = operation.execute(action, option, image)
+        result = operation.execute(action, option, image, expected)
         if action == "choose" and result["result"] == "success" and result["screen"] == "备战":
             if self.preparation_flow is None:
                 result = self.enter_preparation(operation.image)
@@ -379,11 +378,11 @@ class Session:
             self.supply = Supply(self.preparation_reader())
         return self.supply
 
-    def supply_action(self, action="read", option=None, image=None):
+    def supply_action(self, action="read", option=None, image=None, expected=None):
         from screens.supply import SupplyOperation
 
         operation = SupplyOperation(self, self.supply_reader())
-        result = operation.execute(action, option, image)
+        result = operation.execute(action, option, image, expected)
         if action == "choose" and result["result"] == "success" and result["screen"] == "备战":
             if self.preparation_flow is None:
                 result = self.enter_preparation(operation.image)
@@ -413,11 +412,11 @@ class Session:
             self.encounter = Encounter(self.preparation_reader())
         return self.encounter
 
-    def encounter_action(self, action="read", option=None, image=None):
+    def encounter_action(self, action="read", option=None, image=None, expected=None):
         from screens.encounter import EncounterOperation
 
         operation = EncounterOperation(self, self.encounter_reader())
-        result = operation.execute(action, option, image)
+        result = operation.execute(action, option, image, expected)
         if action == "choose" and result["result"] == "success" and result["screen"] == "备战":
             if self.preparation_flow is None:
                 result = self.enter_preparation(operation.image)
@@ -433,11 +432,11 @@ class Session:
             self.battle.begin(result)
         return result
 
-    def protagonist_action(self, action="read", slot=None, option=None, image=None):
+    def protagonist_action(self, action="read", slot=None, option=None, image=None, expected=None):
         from screens.protagonist import ProtagonistOperation
 
         operation = ProtagonistOperation(self, self.protagonist_reader())
-        result = operation.execute(action, slot, option, image)
+        result = operation.execute(action, slot, option, image, expected=expected)
         if action == "confirm" and result["result"] == "success" and result["screen"] == "备战":
             if self.preparation_flow is None:
                 result = self.enter_preparation(operation.image)
@@ -455,14 +454,33 @@ class Session:
             self.battle.begin(result)
         return result
 
-    def enter_preparation(self, image=None, delay=0):
+    def tea_break_action(self, action, option, expected=None, stop_at_entry=False):
+        from screens.tea_break import TeaBreak
+
+        operation = TeaBreak(self, self.preparation_frame())
+        result = operation.execute(action, option, expected=expected)
+        if result["stage"] == "complete":
+            preparation = self.enter_preparation(operation.image, stop_at_entry=stop_at_entry)
+            result = {**preparation, "tea_break": result["tea_break"]}
+        else:
+            try:
+                result = {**self.save_image(operation.image), **result}
+            except game_input.ERRORS as error:
+                # 防：茶歇输入后截图保存失败，操作结果待核对。
+                if not operation.clicked:
+                    raise
+                raise game_input.InputUncertain(
+                    f"茶歇输入后保存截图出错：{type(error).__name__}: {error}") from error
+        return {**result, "action": f"tea-break-{action}", "option": option}
+
+    def enter_preparation(self, image=None, delay=0, stop_at_entry=False):
         from flow.prepare import PreparationFlow
 
         if self.collector is not None:
             self.collector.cancel()
         if self.preparation_flow is None:
             self.preparation_flow = PreparationFlow(self)
-        result = self.preparation_flow.enter(image, delay)
+        result = self.preparation_flow.enter(image, delay, stop_at_entry)
         if self.battle is not None:
             self.battle.update_receipt(result)
             self.battle.begin(result)
@@ -509,10 +527,10 @@ class Session:
         return result
 
 
-    def finish_battle(self, image):
+    def finish_battle(self, image, stop_at_entry=False):
         from screens.battle import finish
 
-        return finish(self, self.battle_reader(), image)
+        return finish(self, self.battle_reader(), image, stop_at_entry)
 
     def continue_battle(self):
         from screens.battle import continue_battle
@@ -532,8 +550,6 @@ class Session:
     def stop(self):
         with self.metadata_lock:
             self.stopping = True
-            if self.reroll_process is not None:
-                self.reroll_process.kill()
         if self.battle_monitor is not None:
             self.battle_monitor.stop()
         if self.collector is not None:
@@ -541,20 +557,80 @@ class Session:
 
 
 def reroll(session, data):
-    from flow.reroll import reroll as run
+    from flow.native_reroll import run
     return session.run("reroll", lambda: run(session, data))
+
+
+def native_reroll(session, data):
+    from flow.native_reroll import run
+
+    return session.run("native-reroll", lambda: run(session, data))
 
 
 def navigate(session, data):
     from flow.navigation import Navigator
 
-    return session.run("navigate", lambda: Navigator(session).run())
+    return session.run("navigate", lambda: Navigator(session).run(stop_at_boss=data["stop_at_boss"]))
 
 
 def environment(session, data):
     from flow.navigation import Navigator
 
     return session.run("environment", lambda: Navigator(session).run(data["option"]))
+
+
+def opening_judge(session, data):
+    from flow.opening_live import judge
+
+    return session.run("opening-judge", lambda: judge(session.observe(), data["kind"], data["branches"]))
+
+
+def opening_partner(session, data):
+    from flow.navigation import Navigator
+
+    return session.run("opening-partner", lambda: Navigator(session).read_partner(data["branches"]))
+
+
+def opening_affix(session, data):
+    from flow.navigation import Navigator
+
+    return session.run("opening-affix", lambda: Navigator(session).read_affixes(data["branches"]))
+
+
+def environment_priority(session, data):
+    from flow.navigation import Navigator
+
+    return session.run("environment-priority", lambda: Navigator(session).run(targets=data["targets"]))
+
+
+def withdraw(session, data):
+    from flow.withdraw import withdraw as run
+
+    return session.run("withdraw", lambda: run(session))
+
+
+def auto_lineup(session, data):
+    from flow.auto_lineup import fill
+
+    return session.run("auto-lineup", lambda: fill(session))
+
+
+def auto_shop(session, data):
+    from flow.auto_shop import run
+
+    return session.run("auto-shop", lambda: run(session))
+
+
+def auto_round(session, data):
+    from flow.auto_round import run
+
+    return session.run("auto-round", lambda: run(session))
+
+
+def auto_advance(session, data):
+    from flow.auto_advance import run
+
+    return session.run("auto-advance", lambda: run(session))
 
 
 def double_dragons(session, data):
@@ -574,27 +650,8 @@ def trail_shop(action):
 
 def tea_break(action):
     def handle(session, data):
-        from screens.tea_break import TeaBreak
-
         name = f"tea-break-{action}"
-
-        def run():
-            operation = TeaBreak(session, session.preparation_frame())
-            result = operation.execute(action, data["option"])
-            if result["stage"] == "complete":
-                preparation = session.enter_preparation(operation.image)
-                result = {**preparation, "tea_break": result["tea_break"]}
-            else:
-                try:
-                    result = {**session.save_image(operation.image), **result}
-                except game_input.ERRORS as error:
-                    if not operation.clicked:
-                        raise
-                    raise game_input.InputUncertain(
-                        f"茶歇输入后保存截图出错：{type(error).__name__}: {error}") from error
-            return {**result, "action": name, "option": data["option"]}
-
-        return session.run(name, run)
+        return session.run(name, lambda: session.tea_break_action(action, data["option"]))
 
     return handle
 
@@ -648,8 +705,18 @@ ROUTES = {
     "/tea-break-commission": tea_break("commission"),
     "/refresh": lambda session, data: session.run("refresh", session.refresh_shop),
     "/reroll": reroll,
+    "/native-reroll": native_reroll,
     "/navigate": navigate,
     "/environment": environment,
+    "/environment-priority": environment_priority,
+    "/withdraw": withdraw,
+    "/auto-lineup": auto_lineup,
+    "/auto-shop": auto_shop,
+    "/auto-round": auto_round,
+    "/auto-advance": auto_advance,
+    "/opening-partner": opening_partner,
+    "/opening-affix": opening_affix,
+    "/opening-judge": opening_judge,
     "/observe": lambda session, data: session.run("observe", session.observe),
     "/strategy-refresh": strategy("refresh"),
     "/strategy-choose": strategy("choose"),
@@ -726,12 +793,16 @@ def request(command, info=None, data=None):
         headers={"Content-Type": "application/json"},
     )
     timeout = 60 if (
-        command in {"navigate", "observe", "strategy-refresh",
+        command in {"navigate", "observe", "opening-judge", "environment-priority", "strategy-refresh",
                     "strategy-choose", "prepare", "continue-battle", "settle"}
         or command.startswith(("protagonist", "supply", "encounter", "tea-break"))
     ) else 30
-    if command == "reroll":
+    if command in {"reroll", "native-reroll"}:
         timeout = None  # 刷局跨多场战斗，由 stop 中止。
+    if command == "withdraw":
+        timeout = 240  # 等待结算及后续页面，并留出 OCR 初始化时间。
+    if command in {"auto-lineup", "auto-shop", "auto-round", "auto-advance"}:
+        timeout = None  # 连续游戏操作由停止服务中止后续步骤。
     # 防：批量经验购买逐次等待确认，超过默认单条命令通信时限。
     if command == "buy-experience":
         timeout += min(5 * (data["xp"] // 4), 3600)

@@ -45,6 +45,31 @@ class OpeningRulesTests(unittest.TestCase):
         del samples["environment"]
         self.assertEqual(evaluate(rule, samples, NAMES)["result"], "uncertain")
 
+    def test_new_named_stages_keep_candidates_and_owned_separate(self):
+        for kind in ("partner", "character_candidate", "character_owned", "equipment_candidate", "equipment_owned"):
+            with self.subTest(kind=kind):
+                rule = plan()
+                rule["nodes"]["boss"] = {"kind": kind, "branches": [
+                    {"mode": "present", "target": "目标", "next": "keep"}], "otherwise": "restart"}
+                self.assertEqual(evaluate(rule, {kind: sample("目标")}, NAMES)["decision"], "keep")
+                self.assertEqual(evaluate(rule, {kind: sample("其他", complete=False)}, NAMES)["result"], "uncertain")
+                self.assertEqual(evaluate(rule, {"affix": sample("目标")}, NAMES)["result"], "uncertain")
+
+    def test_environment_selection_defaults_to_refresh_and_records_choice(self):
+        rule = plan()
+        rule["nodes"]["boss"] = {"kind": "environment_select", "branches": [
+            {"mode": "present", "target": "目标", "next": "keep"}], "otherwise": "restart"}
+        scene = {"environment": sample("目标", "其他", "第三项")}
+        result = evaluate(rule, scene, NAMES)
+        self.assertEqual(result["path"][1]["selection"], "目标")
+        scene["environment"] = sample("其他", "第三项", "第四项")
+        self.assertIn("刷新", evaluate(rule, scene, NAMES)["message"])
+        scene["environment"]["refresh_exhausted"] = True
+        self.assertEqual(evaluate(rule, scene, NAMES)["decision"], "restart")
+        scene["environment"] = sample("其他", "第三项")
+        scene["environment"]["refresh_exhausted"] = True
+        self.assertEqual(evaluate(rule, scene, NAMES)["result"], "uncertain")
+
     def test_first_hit_wins_and_trace_records_branch(self):
         result = evaluate(plan(), sample("能量逃逸", "后台熄火"), NAMES)
         self.assertEqual(result, {"result": "success", "decision": "keep", "path": [

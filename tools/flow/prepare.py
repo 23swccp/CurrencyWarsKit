@@ -26,6 +26,7 @@ class PreparationFlow:
         self.image = None
         self.clicked = False
         self.blank_clicks = 0
+        self.stop_at_entry = False
 
     def capture(self):
         job = self.session.controller.post_screencap().wait()
@@ -83,7 +84,7 @@ class PreparationFlow:
         return self.confirm(closed=True)
 
     def open_protagonist(self, result):
-        if result["screen"] == "选择主角" and result.get("stage") == "entry":
+        if not self.stop_at_entry and result["screen"] == "选择主角" and result.get("stage") == "entry":
             operation = ProtagonistOperation(self.session, self.session.protagonist_reader())
             result = operation.execute("open", image=self.image, observation=result)
             self.image = operation.image
@@ -91,6 +92,8 @@ class PreparationFlow:
         return result
 
     def advance_tea_break(self, result):
+        if self.stop_at_entry and result["screen"] == TEA_BREAK and result["stage"] == "entry":
+            return result, {}
         if result["screen"] != TEA_BREAK or result["stage"] not in {"entry", "dialogue", "reward", "settlement"}:
             return result, {}
         operation = TeaBreak(self.session, self.image)
@@ -109,14 +112,15 @@ class PreparationFlow:
         self.clicked = self.clicked or clicked
         return result
 
-    def enter(self, image=None, delay=0):
+    def enter(self, image=None, delay=0, stop_at_entry=False):
         self.collected = False
-        return self.resume(image, delay)
+        return self.resume(image, delay, stop_at_entry)
 
-    def resume(self, image=None, delay=0):
+    def resume(self, image=None, delay=0, stop_at_entry=False):
         self.image = image
         self.clicked = False
         self.blank_clicks = 0
+        self.stop_at_entry = stop_at_entry
         tea_break = {}
         try:
             if delay:
@@ -154,6 +158,9 @@ class PreparationFlow:
                 result["synthesis"] = synthesis
                 if not clicked or synthesis["result"] == "success":
                     result["aha_equipment"] = aha
+            if (stop_at_entry and result["screen"] in {"选择主角", TEA_BREAK}
+                    and result.get("stage") == "entry"):
+                result = {**result, **self.reader.observe(self.image), "needs_ai": True}
         except ERRORS as error:
             if self.image is None:
                 raise

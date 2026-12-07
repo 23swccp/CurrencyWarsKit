@@ -184,13 +184,16 @@ class EncounterOperation:
             return None
         return self.wait(following, "遭遇确认后的界面待核对")
 
-    def execute(self, action="read", option=None, image=None):
+    def execute(self, action="read", option=None, image=None, expected=None):
         try:
             result = self.observe(image)
             if result["result"] == "success":
                 if action == "refresh":
                     result = self.refresh(result)
                 elif action == "choose":
+                    # 防：自动决策后遭遇槽的难度或奖励发生变化。
+                    if expected is not None and result["options"][option - 1] != expected:
+                        return {**result, "result": "uncertain", "message": "遭遇选项已变化，请重新判断"}
                     result = self.choose(option, result)
         except ERRORS as error:
             # 防：输入已发出后出错，返回待核对而非确定失败。

@@ -317,7 +317,7 @@ class BattleFinishTests(unittest.TestCase):
         result = finish(self.session, self.reader, "settlement")
         self.session.controller.post_click.assert_called_once_with(*CONTINUE_BUTTON)
         self.sleep.assert_not_called()
-        self.session.enter_preparation.assert_called_once_with(delay=8)
+        self.session.enter_preparation.assert_called_once_with(delay=8, stop_at_entry=False)
         self.assertEqual(result["screenshot"], "prepared.png")
         self.assertEqual(result["action"], "continue-battle")
         self.assertEqual(self.reader.begin.call_args_list, [

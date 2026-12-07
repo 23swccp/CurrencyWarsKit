@@ -86,6 +86,13 @@ class BuyTests(TestCase):
         self.assertEqual((result["evidence"]["gold_before"], result["evidence"]["gold_after"]), (18, 16))
         self.assertTrue(result["evidence"]["shop_slot_empty"])
 
+    def test_expected_character_change_stops_before_click(self):
+        session = self.session()
+        result = session.buy_character("shop_3", "那刻夏")
+        self.assertEqual(result["result"], "failed")
+        self.assertIn("目标角色已变化", result["message"])
+        self.assertEqual(session.controller.clicks, [])
+
     def test_closed_shop_is_rejected_without_click(self):
         session = self.session()
         scene = session.preparation_scene(frame("before"))

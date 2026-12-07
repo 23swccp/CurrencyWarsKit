@@ -67,6 +67,27 @@ class ExperienceTests(TestCase):
         self.assertEqual(session.controller.clicks, [(297, 860)] * 3)
         self.assertEqual(session.preparation.numbers.call_count, 5)
 
+    def test_auto_upgrade_stops_before_click_if_decision_frame_changed(self):
+        from screens.experience import buy
+        session = self.session([numbers(53, 0)])
+        expected = {key: value for key, value in numbers(54, 0).items() if key != "experience_cost"}
+        result = buy(session, 4, expected=expected)
+        self.assertEqual(result["result"], "uncertain")
+        self.assertIn("局势发生变化", result["message"])
+        self.assertEqual(session.controller.clicks, [])
+
+    def test_stop_during_resource_initialization_does_not_click(self):
+        from screens.experience import buy
+        session = self.session([numbers(20, 0)])
+        def stopping(controller):
+            session.stopping = True
+            return Mock()
+        with patch("screens.experience.purchase_tasker", side_effect=stopping):
+            result = buy(session, 4)
+        self.assertEqual(result["result"], "failed")
+        self.assertEqual(result["xp_bought"], 0)
+        self.assertEqual(session.controller.clicks, [])
+
     def test_insufficient_budget_unexpected_price_and_open_shop_send_no_click(self):
         cases = ((numbers(8, 0), "closed", "failed"),
                  (numbers(12, 0, cost=5), "closed", "uncertain"),

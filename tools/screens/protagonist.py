@@ -243,7 +243,7 @@ class ProtagonistOperation:
             self.observation = self.observe(self.image)
         return {**self.observation, "result": "uncertain", "message": "主角确认后的备战与行动按钮文字待核对"}
 
-    def execute(self, action="read", slot=None, option=None, image=None, observation=None):
+    def execute(self, action="read", slot=None, option=None, image=None, observation=None, expected=None):
         try:
             self.image = self.capture() if image is None else image
             result = self.observe(self.image) if observation is None else observation
@@ -257,8 +257,15 @@ class ProtagonistOperation:
                 if result["result"] != "success":
                     return result
                 if action == "character":
+                    # 防：自动决策后该槽的角色发生变化。
+                    current = result["characters"][slot]
+                    if expected is not None and (not current or current.get("name") != expected):
+                        return {**result, "result": "uncertain", "message": "主角候选已变化，请重新判断"}
                     result = self.choose_character(slot, result)
                 elif action == "aura":
+                    # 防：自动决策后该侧光环内容发生变化。
+                    if expected is not None and result["options"][option - 1] != expected:
+                        return {**result, "result": "uncertain", "message": "主角光环已变化，请重新判断"}
                     result = self.choose_aura(option, result)
                 elif action == "refresh":
                     result = self.refresh(option, result)
