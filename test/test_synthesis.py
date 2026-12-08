@@ -103,6 +103,17 @@ class SynthesisTests(unittest.TestCase):
         self.assertIsNone(synthesis.preview(self.reader, frame("aha-preview"), choice))
         self.assertIsNone(synthesis.preview(self.reader, frame("confirm"), recipes()[0]))
 
+    def test_live_counter_spiral_preview_matches_recipe(self):
+        with Image.open(FIXTURES / "counter-spiral-preview.png") as source:
+            crop = np.asarray(source.convert("RGB"))[:, :, ::-1]
+        image = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        image[350:520, 1580:1890] = crop
+        recipe = next(item for item in recipes() if item["result"] == "counter_spiral_dance")
+        result = synthesis.preview(self.reader, image, recipe)
+        self.assertIsNotNone(result)
+        self.assertEqual([item["id"] for item in result["items"]],
+                         ["flower_of_life", "roller_skates", "counter_spiral_dance"])
+
     def test_aha_preview_mask_blocks_even_when_three_icons_match(self):
         choice = {"materials": ["a", "b"], "result": "c"}
         with patch.object(self.reader.inventory.equipment, "match", side_effect=[{"id": "a"}, {"id": "b"}, {"id": "c"}]):

@@ -1,5 +1,9 @@
 """按现有角色站位资料填充空上阵位。"""
 
+from time import monotonic, sleep
+
+from game.input import execute
+
 def next_move(scene):
     slots = scene["slots"]
     deployment = scene["deployment"]
@@ -10,8 +14,13 @@ def next_move(scene):
     if current >= limit:
         return {"result": "success", "message": "上阵人数已满"}
     candidates = []
+    deployed = {card["name"] for slot, card in slots.items()
+                if slot.startswith(("front_", "back_")) and card and "name" in card}
     for slot, card in slots.items():
         if not slot.startswith("bench_") or not card or "name" not in card or not card.get("positions"):
+            continue
+        # 防：实机已有灵砂上阵时，再拖另一张灵砂未能上阵。
+        if card["name"] in deployed:
             continue
         candidates.append((int(slot.split("_")[1]), slot, card))
     for _, source, card in sorted(candidates):
@@ -51,6 +60,29 @@ def fill(session):
         if moved.get("action") != "move":
             return {**moved, "moves": moves}
         after = session.observe()
+        deadline = monotonic() + 5
+        cleared_hover = False
+        # 防：实机拖动后角色暂时消失或目标槽显示未知，等待动画结束后核对。
+        while (after["result"] == "success" and after["screen"] == "备战" and after["shop"] == "closed"
+               and after["slots"][choice["source"]] is None
+               and (after["slots"][choice["target"]] is None
+                    or after["slots"][choice["target"]].get("unknown"))
+               and not session.stopping and monotonic() < deadline):
+            # 防：实机拖动后鼠标悬停使云璃卡片抬起，头像无法确认；点击空白取消悬停。
+            if (after["slots"][choice["target"]] or {}).get("unknown") and not cleared_hover:
+                cleared_hover = True
+                after = execute("上阵取消悬停", lambda: session.controller.post_click(1450, 800), session.observe)
+            else:
+                sleep(0.3)
+                after = session.observe()
+        # 防：等待落位期间收到停止请求，不再处理可能出现的选择页。
+        if session.stopping:
+            return {"result": "failed", "message": "服务正在停止", "moves": moves}
+        # 防：最后一帧识别耗时跨过期限时，悬停的未知头像尚未解除。
+        if (not cleared_hover and after["result"] == "success" and after["screen"] == "备战"
+                and after["shop"] == "closed" and after["slots"][choice["source"]] is None
+                and (after["slots"][choice["target"]] or {}).get("unknown")):
+            after = execute("上阵取消悬停", lambda: session.controller.post_click(1450, 800), session.observe)
         if after["result"] == "success" and after["screen"] == "双龙吟":
             from flow.auto_choice import resolve
             after = resolve(session, after, stop_at_entry=True)

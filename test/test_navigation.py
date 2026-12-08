@@ -16,6 +16,7 @@ class NavigationTests(unittest.TestCase):
         nav = Navigator.__new__(Navigator)
         nav.clicked = False
         nav.stop_at_boss = False
+        nav.preserve_on_timeout = False
         nav.session = Mock()
         nav.session.stopping = False
         nav.session.capture.return_value = {"screenshot": "test.png"}
@@ -33,6 +34,151 @@ class NavigationTests(unittest.TestCase):
         nav.enter_rank = Mock(return_value={"screen": "标准博弈入口"})
         self.assertEqual(nav.run()["screen"], "标准博弈入口")
         nav.click.assert_called_once_with(1590, 973)
+
+    def test_opening_start_page_identifies_home_mode_and_boss_from_one_frame(self):
+        cases = [(["开始货币战争"], ["货币战争"], [], [], "货币战争首页"),
+                 (["进入标准博弈"], [], ["标准博弈"], [], "模式选择"),
+                 (["下一步"], [], [], ["本场对局首领"], "首领信息"),
+                 (["开始货币战争", "进入标准博弈"], ["货币战争"], ["标准博弈"], [], "未知"),
+                 (["开始货币战争"], [], [], [], "未知")]
+        for button, header, modes, boss, expected in cases:
+            with self.subTest(expected=expected):
+                nav = self.navigator([])
+                nav.texts.side_effect = [button, header, modes, boss] * (3 if expected == "未知" else 1)
+                with patch("flow.navigation.sleep"):
+                    result = nav.opening_start_page()
+                self.assertEqual(result["screen"], expected)
+                self.assertEqual(result["result"], "uncertain" if expected == "未知" else "success")
+                self.assertEqual(nav.capture_image.call_count, 3 if expected == "未知" else 1)
+                nav.click.assert_not_called()
+
+    def test_opening_start_retries_unknown_then_recognizes_page(self):
+        nav = self.navigator([])
+        nav.capture_image.side_effect = ["loading", "ready"]
+        nav.texts.side_effect = [[], [], [], [], ["进入标准博弈"], [], ["标准博弈"], []]
+        with patch("flow.navigation.sleep") as sleep:
+            result = nav.opening_start_page()
+        self.assertEqual((result["result"], result["screen"]), ("success", "模式选择"))
+        nav.session.save_image.assert_called_once_with("ready")
+        sleep.assert_called_once_with(0.5)
+        nav.click.assert_not_called()
+
+    def test_opening_start_stops_before_next_ocr(self):
+        nav = self.navigator([])
+        nav.texts.return_value = []
+        with patch("flow.navigation.sleep", side_effect=lambda _: setattr(nav.session, "stopping", True)):
+            result = nav.opening_start_page()
+        self.assertEqual(result["message"], "服务正在停止")
+        nav.capture_image.assert_called_once()
+        nav.click.assert_not_called()
+
+    def test_navigation_continues_after_initial_unrecognized_frame(self):
+        nav = self.navigator([])
+        nav.preserve_on_timeout = True
+        nav.texts.side_effect = [[], [], [], [], ["进入标准博弈"], [], ["标准博弈"], []]
+        nav.enter_rank = Mock(return_value={"result": "success", "screen": "职级选择"})
+        with patch("flow.navigation.sleep"):
+            result = nav.run(stop_at_boss=True)
+        self.assertEqual(result["screen"], "职级选择")
+        nav.enter_rank.assert_called_once()
+
+    def test_navigation_dispatches_by_identified_mode_not_extra_button_text(self):
+        nav = self.navigator([])
+        nav.preserve_on_timeout = True
+        nav.texts.side_effect = [["进入标准博弈", "下一步", "开始货币战争"], [], ["标准博弈"], []]
+        nav.enter_rank = Mock(return_value={"result": "success", "screen": "职级选择"})
+        result = nav.run(stop_at_boss=True)
+        self.assertEqual(result["screen"], "职级选择")
+        nav.opening.assert_not_called()
+        nav.click.assert_not_called()
+        nav.enter_rank.assert_called_once()
+
+    def test_home_start_retries_only_after_home_is_reconfirmed(self):
+        nav = self.navigator([([], []), (["进入标准博弈"], ["标准博弈"])])
+        nav.preserve_on_timeout = True
+        home = {"result": "success", "screen": "货币战争首页", "buttons": ["开始货币战争"], "modes": []}
+        mode = {"result": "success", "screen": "模式选择", "buttons": ["进入标准博弈"], "modes": ["标准博弈"]}
+        nav.opening_start_page = Mock(side_effect=[home, home, mode])
+        nav.enter_rank = Mock(return_value={"result": "success", "screen": "职级选择"})
+        with patch("flow.navigation.monotonic", side_effect=[0, 9, 10]), patch("flow.navigation.sleep"):
+            result = nav.run(stop_at_boss=True)
+        self.assertEqual(result["screen"], "职级选择")
+        self.assertEqual(nav.click.call_args_list, [call(1590, 973), call(1590, 973)])
+        self.assertEqual(nav.opening_start_page.call_count, 3)
+
+    def test_home_start_does_not_retry_when_page_is_unknown(self):
+        nav = self.navigator([([], [])])
+        nav.preserve_on_timeout = True
+        home = {"result": "success", "screen": "货币战争首页", "buttons": ["开始货币战争"], "modes": []}
+        unknown = {"result": "uncertain", "screen": "未知", "screenshot": "unknown.png", "message": "未确认"}
+        nav.opening_start_page = Mock(side_effect=[home, unknown])
+        with patch("flow.navigation.monotonic", side_effect=[0, 9]), patch("flow.navigation.sleep"):
+            result = nav.run(stop_at_boss=True)
+        self.assertEqual((result["result"], result["screenshot"]), ("uncertain", "unknown.png"))
+        nav.click.assert_called_once_with(1590, 973)
+
+    def test_mode_text_alone_does_not_trigger_next_action(self):
+        nav = self.navigator([(["进入超频博弈"], ["标准博弈"])])
+        nav.preserve_on_timeout = True
+        home = {"result": "success", "screen": "货币战争首页", "buttons": ["开始货币战争"], "modes": []}
+        unknown = {"result": "uncertain", "screen": "未知", "message": "未确认"}
+        nav.opening_start_page = Mock(side_effect=[home, unknown])
+        with patch("flow.navigation.monotonic", return_value=0), patch("flow.navigation.sleep"):
+            result = nav.run(stop_at_boss=True)
+        self.assertEqual(result["result"], "uncertain")
+        nav.click.assert_called_once_with(1590, 973)
+
+    def test_home_start_stops_after_three_confirmed_attempts(self):
+        nav = self.navigator([([], [])] * 3)
+        nav.preserve_on_timeout = True
+        home = {"result": "success", "screen": "货币战争首页", "buttons": ["开始货币战争"], "modes": [], "screenshot": "home.png"}
+        nav.opening_start_page = Mock(return_value=home)
+        with patch("flow.navigation.monotonic", side_effect=[0, 9, 10, 19, 20, 29]), patch("flow.navigation.sleep"):
+            result = nav.run(stop_at_boss=True)
+        self.assertEqual(result["result"], "uncertain")
+        self.assertIn("点击 3 次", result["message"])
+        self.assertEqual(nav.click.call_count, 3)
+
+    def test_opening_home_saved_frame_passes_real_ocr(self):
+        with Image.open(Path(__file__).parent / "fixtures" / "settlement" / "home.png") as source:
+            frame = np.asarray(source.convert("RGB"))[:, :, ::-1].copy()
+        session = Mock(stopping=False)
+        session.controller = ImageController(frame)
+        self.assertTrue(session.controller.set_screenshot_use_raw_size(True))
+        self.assertTrue(session.controller.post_connection().wait().succeeded)
+        session.save_image.return_value = {"screenshot": "home.png"}
+        nav = Navigator(session, preserve_on_timeout=True)
+        self.assertEqual(nav.opening_start_page()["screen"], "货币战争首页")
+
+    def test_opening_navigation_timeout_preserves_page_without_escape(self):
+        nav = self.navigator([])
+        nav.preserve_on_timeout = True
+        nav.texts.return_value = ["投资环境"]
+        from flow.navigation import NavigationStopped
+        with self.assertRaises(NavigationStopped) as stopped:
+            nav.timeout("页面未确认")
+        self.assertEqual(stopped.exception.result["screen"], "投资环境")
+        self.assertIn("保留当前页面", stopped.exception.result["message"])
+        nav.session.controller.post_click_key.assert_not_called()
+
+    def test_navigation_rechecks_page_before_input(self):
+        nav = self.navigator([])
+        nav.preserve_on_timeout = True
+        nav.opening_start_page = Mock(return_value={"result": "uncertain", "screen": "未知", "screenshot": "changed.png"})
+        result = nav.run(stop_at_boss=True)
+        self.assertEqual((result["result"], result["screenshot"]), ("uncertain", "changed.png"))
+        nav.click.assert_not_called()
+        nav.session.controller.post_click_key.assert_not_called()
+
+    def test_stopping_before_navigation_click_sends_no_input(self):
+        nav = self.navigator([])
+        nav.click = Navigator.click.__get__(nav, Navigator)
+        nav.preserve_on_timeout = True
+        nav.session.stopping = True
+        from flow.navigation import NavigationStopped
+        with self.assertRaises(NavigationStopped):
+            nav.click(1590, 973)
+        nav.session.controller.post_click.assert_not_called()
 
     def test_other_mode_selects_standard(self):
         nav = self.navigator([(["进入超频博弈"], ["标准博弈"]), (["进入标准博弈"], ["标准博弈"])])
@@ -235,11 +381,37 @@ class NavigationTests(unittest.TestCase):
         result = nav.read_affixes(branches)
         self.assertEqual(result["branch"], 1)
         self.assertEqual(result["affixes"], ["后台熄火", "追忆时耗"])
-        nav.texts.side_effect = [["本场对局首领"], ["追忆时耗"]]
-        result = nav.read_affixes(branches)
+        nav.texts.side_effect = [["本场对局首领"], ["追忆时耗"], ["本场对局首领"], ["追忆时耗"],
+                                 ["本场对局首领"], ["追忆时耗"]]
+        with patch("flow.navigation.sleep"):
+            result = nav.read_affixes(branches)
         self.assertEqual(result["result"], "uncertain")
         self.assertNotIn("branch", result)
         nav.click.assert_not_called()
+
+    def test_affix_retries_when_other_affix_appears_first(self):
+        nav = self.navigator([])
+        nav.texts.side_effect = [["本场对局首领"], ["追忆时耗"], ["本场对局首领"], ["追忆时耗", "后台熄火"]]
+        with patch("flow.navigation.sleep"):
+            result = nav.read_affixes([{"mode": "present", "target": "后台熄火"}])
+        self.assertEqual((result["result"], result["branch"]), ("success", 0))
+
+    def test_affix_first_matching_branch_needs_no_later_target(self):
+        nav = self.navigator([])
+        nav.texts.side_effect = [["本场对局首领"], ["后台熄火"]]
+        branches = [{"mode": "present", "target": "后台熄火"},
+                    {"mode": "present", "target": "追忆时耗"}]
+        result = nav.read_affixes(branches)
+        self.assertEqual((result["result"], result["branch"]), ("success", 0))
+        self.assertEqual(nav.capture_image.call_count, 1)
+
+    def test_affix_retry_stops_if_page_changes(self):
+        nav = self.navigator([])
+        nav.texts.side_effect = [["本场对局首领"], ["追忆时耗"], ["投资环境"]]
+        with patch("flow.navigation.sleep"):
+            result = nav.read_affixes([{"mode": "present", "target": "后台熄火"}])
+        self.assertEqual(result["message"], "未确认首领信息页")
+        self.assertNotIn("screen", result)
 
     def test_affix_node_requires_boss_page(self):
         nav = self.navigator([])
@@ -248,6 +420,32 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(result["result"], "uncertain")
         self.assertEqual(nav.texts.call_count, 1)
         nav.click.assert_not_called()
+
+    def test_adventure_intro_is_confirmed_before_pipeline(self):
+        nav = self.navigator([])
+        nav.tasker = Mock()
+        nav.texts.side_effect = [["本局奇遇"], ["点击空白处继续"]]
+        job = Mock(succeeded=True)
+        with patch("flow.navigation.run_pipeline", return_value=job) as run:
+            result = nav.dismiss_adventure_intro()
+        self.assertEqual(result["result"], "success")
+        self.assertEqual(run.call_args.args[1], "DismissAdventureIntro")
+        self.assertEqual(run.call_args.args[2]["DismissAdventureIntro"]["timeout"], 8000)
+
+    def test_other_screen_does_not_dismiss_adventure_intro(self):
+        nav = self.navigator([])
+        nav.texts.side_effect = [[], []]
+        with patch("flow.navigation.run_pipeline") as run:
+            self.assertIsNone(nav.dismiss_adventure_intro())
+        run.assert_not_called()
+
+    def test_affixes_wait_for_delayed_animation(self):
+        nav = self.navigator([])
+        nav.texts.side_effect = [["本场对局首领"], ["敌人难度89"], ["本场对局首领"], ["追忆时耗"]]
+        with patch("flow.navigation.sleep") as sleep, patch("flow.navigation.monotonic", side_effect=[0, 1]):
+            result = nav.read_affixes([])
+        self.assertEqual(result["affixes"], ["追忆时耗"])
+        sleep.assert_called_once_with(0.3)
 
     def test_saved_boss_frame_reads_affixes_with_real_ocr(self):
         from flow.native_reroll import affix_decision
@@ -488,10 +686,11 @@ class NavigationTests(unittest.TestCase):
         job = nav.tasker.post_task.return_value.wait.return_value
         job.succeeded = True
         job.get.return_value = Mock(nodes=[Mock(name="ConfirmRandomEnvironment", completed=True)])
-        with patch("flow.navigation.sleep"), patch("screens.environment.random_reveal", return_value=["特权阶级", "装备"]):
+        with patch("flow.navigation.sleep") as sleep, patch("screens.environment.random_reveal", return_value=["特权阶级", "装备"]):
             result = nav.run(1)
         self.assertEqual(result["random_environment"], ["特权阶级", "装备"])
         self.assertTrue(result["pipeline"]["succeeded"])
+        self.assertIn(call(3), sleep.call_args_list)
         self.assertEqual(nav.click.call_args_list, [call(440, 530), call(960, 984)])
         nav.tasker.post_task.assert_called_once()
         nav.session.save_image.assert_called_once_with("board")

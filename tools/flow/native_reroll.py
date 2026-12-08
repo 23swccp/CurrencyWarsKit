@@ -102,8 +102,20 @@ def run(session, options):
             return {**selected, "attempt": attempt}
         if not selected.get("input_sent"):
             return {**selected, "result": "uncertain", "attempt": attempt, "message": "投资环境未确认选择"}
+        # 防：蓝海随机环境确认 Pipeline 失败时可能仍停留在揭示页。
+        if "pipeline" in selected and not selected["pipeline"]["succeeded"]:
+            return {**selected, "result": "uncertain", "attempt": attempt}
         # 环境选择当前返回待确认；只读观察确认备战后才能继续。
         scene = session.observe()
+        if scene["result"] != "success" or scene["screen"] != "备战" or scene["shop"] != "closed":
+            # 防：备战识别期间服务停止，不再读取或关闭介绍。
+            if session.stopping:
+                return {"result": "failed", "attempt": attempt, "message": "服务正在停止"}
+            intro = navigator.dismiss_adventure_intro()
+            if intro is not None:
+                if intro["result"] != "success":
+                    return {**intro, "attempt": attempt}
+                scene = session.observe()
         if scene["result"] != "success" or scene["screen"] != "备战" or scene["shop"] != "closed":
             return {**scene, "result": "uncertain", "attempt": attempt,
                     "message": f"投资环境选择后备战待确认：{selected.get('message', '')}"}

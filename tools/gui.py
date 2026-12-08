@@ -3,6 +3,7 @@ import json
 import logging
 from pathlib import Path
 import sys
+import tempfile
 
 from PySide6.QtCore import QPointF, Qt, QProcess, QRectF
 from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPen, QPixmap, QPolygonF
@@ -131,6 +132,7 @@ class Window(QMainWindow):
         self.processes = {}
         self.dialog = None
         self.cards = []
+        self.opening_plan_path = None
         self.build_ui()
         self.load_catalog()
         self.load_cards()
@@ -160,6 +162,10 @@ class Window(QMainWindow):
         self.status = QLabel("服务状态查询中")
         self.status.setObjectName("status")
         top.addWidget(self.status)
+        self.opening_start = QPushButton("开始运行方案")
+        self.opening_start.setProperty("primary", True)
+        self.opening_start.clicked.connect(self.start_opening)
+        top.addWidget(self.opening_start)
         quick = QPushButton("快捷刷局")
         quick.setToolTip("使用下方条件刷局；不执行当前节点方案")
         quick.clicked.connect(self.show_quick_reroll)
@@ -402,7 +408,29 @@ class Window(QMainWindow):
             args.append("--environment=" + self.environment)
         self.start_button.setEnabled(False)
         self.settings.setEnabled(False)
+        self.opening_start.setEnabled(False)
         self.run_cli("reroll", args)
+
+    def start_opening(self):
+        from flow.opening_rules import validate
+        # 防：画布草稿可能缺少条件、出口或有不可达节点。
+        try:
+            validate(self.opening_editor.plan, set(self.opening_editor.icons))
+            content = json.dumps(self.opening_editor.plan, ensure_ascii=False)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".json", delete=False) as file:
+                self.opening_plan_path = Path(file.name)
+                file.write(content)
+        except (OSError, ValueError) as error:
+            if self.opening_plan_path is not None:
+                self.opening_plan_path.unlink(missing_ok=True)
+                self.opening_plan_path = None
+            logger.error("方案无法启动: %s: %s", type(error).__name__, error)
+            QMessageBox.warning(self, "方案无法启动", str(error))
+            return
+        self.opening_start.setEnabled(False)
+        self.settings.setEnabled(False)
+        self.start_button.setEnabled(False)
+        self.run_cli("opening-run", ["opening-run", str(self.opening_plan_path)])
 
     def run_cli(self, action, args):
         # 防：同时发起多个服务启停请求会让界面状态与完成顺序不一致。
@@ -410,6 +438,7 @@ class Window(QMainWindow):
             self.settings.setEnabled(False)
             self.stop_button.setEnabled(False)
             self.start_button.setEnabled(False)
+            self.opening_start.setEnabled(False)
         process = QProcess(self)
         process.setProgram(sys.executable)
         process.setArguments([str(CLI), *args])
@@ -417,7 +446,7 @@ class Window(QMainWindow):
         process.errorOccurred.connect(lambda error, name=action: self.process_error(name, error))
         self.processes[action] = process
         if action != "windows":
-            self.status.setText("刷取中" if action == "reroll" else "处理中")
+            self.status.setText("刷取中" if action in {"reroll", "opening-run"} else "处理中")
         process.start()
 
     def process_error(self, action, error):
@@ -430,10 +459,15 @@ class Window(QMainWindow):
             process.deleteLater()
 
     def release_controls(self, action):
+        if action == "opening-run" and self.opening_plan_path is not None:
+            self.opening_plan_path.unlink(missing_ok=True)
+            self.opening_plan_path = None
         service_busy = any(name in self.processes for name in ("start", "stop", "status"))
+        running = any(name in self.processes for name in ("reroll", "opening-run"))
         self.stop_button.setEnabled(not service_busy)
-        self.settings.setEnabled(not service_busy and "reroll" not in self.processes)
-        self.start_button.setEnabled(not service_busy and "reroll" not in self.processes)
+        self.settings.setEnabled(not service_busy and not running)
+        self.start_button.setEnabled(not service_busy and not running)
+        self.opening_start.setEnabled(not service_busy and not running)
 
     def finished(self, action, code):
         process = self.processes.pop(action)
@@ -463,7 +497,7 @@ class Window(QMainWindow):
         if action in {"opening-partner", "opening-affix", "opening-judge"}:
             self.status.setText("节点判断完成")
             QMessageBox.information(self, "节点判断", result["message"])
-        elif action == "reroll":
+        elif action in {"reroll", "opening-run"}:
             self.status.setText("刷取完成")
             QMessageBox.information(self, "刷取完成", result.get("message", "已完成"))
         else:

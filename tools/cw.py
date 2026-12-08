@@ -40,6 +40,8 @@ def main():
     start.add_argument("--hwnd", type=window_handle, required=True, help="windows 返回的窗口句柄")
     start.add_argument("--method", choices=["framepool", "screendc", "printwindow"],
                        default="framepool", help="截图方式；默认 framepool，不自动切换")
+    start.add_argument("--input", choices=["foreground", "background"], default="foreground",
+                       help="输入方式；background 为实验性后台输入")
     commands.add_parser("screenshot", help="截图到 .runtime/screenshots，返回编号后的文件路径")
     navigate = commands.add_parser("navigate", help="进入标准博弈，复位最高职级并开始对局")
     navigate.add_argument("--stop-at-boss", action="store_true", help="停在首领信息页")
@@ -57,6 +59,8 @@ def main():
     opening = commands.add_parser("opening-check", help="离线校验节点式开局方案，可用样本演练")
     opening.add_argument("plan", help="方案 JSON 文件")
     opening.add_argument("--sample", help="词条识别样本 JSON 文件")
+    opening_run = commands.add_parser("opening-run", help="运行节点式开局方案")
+    opening_run.add_argument("plan", help="方案 JSON 文件")
     opening_read = commands.add_parser("opening-read", help="离线读取首领截图中的奇遇伙伴")
     opening_read.add_argument("image", help="1920×1080 首领信息截图")
     partner = commands.add_parser("opening-partner", help="按条件只读判断当前首领信息页的伙伴")
@@ -174,6 +178,17 @@ def main():
                     re.compile(pattern)
                 except re.error as error:
                     native.error(f"筛选表达式无效：{error}")
+    # 防：ScreenDC 截取屏幕可见内容，遮挡时不能作为后台截图。
+    if args.command == "start" and args.input == "background" and args.method == "screendc":
+        start.error("后台输入须使用 framepool 或 printwindow 截图")
+    if args.command == "opening-run":
+        from flow.opening_rules import catalog, read_json, validate
+        # 防：方案文件来自命令行，执行前校验结构与出口。
+        try:
+            args.opening_plan = read_json(args.plan)
+            validate(args.opening_plan, {entry["name"] for entry in catalog()})
+        except (OSError, ValueError) as error:
+            opening_run.error(f"方案无效：{error}")
     if args.command in ("opening-partner", "opening-affix", "opening-judge"):
         # 防：条件来自命令行文本，必须是可用的伙伴条件。
         try:
@@ -239,7 +254,7 @@ def main():
                 service.init_maa()
                 data = service.windows(args.title)
             elif args.command == "start":
-                data = service.start(args.hwnd, args.method)
+                data = service.start(args.hwnd, args.method, args.input)
             elif args.command == "status":
                 data = service.status()
             elif args.command == "stop":
@@ -255,6 +270,8 @@ def main():
                     data = service.request("opening-partner", data={"branches": args.branches})
                 elif args.command == "opening-affix":
                     data = service.request("opening-affix", data={"branches": args.branches})
+                elif args.command == "opening-run":
+                    data = service.request("opening-run", data={"plan": args.opening_plan})
                 elif args.command == "navigate":
                     data = service.request("navigate", data={"stop_at_boss": args.stop_at_boss})
                 elif args.command in {"reroll", "native-reroll"}:

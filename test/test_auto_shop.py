@@ -10,7 +10,7 @@ def board():
 
 def market(name=None, mode="free"):
     return {"result": "success", "screen": "备战", "shop": "open", "shop_slots": {"shop_1": name},
-            "shop_goods": {}, "refresh_mode": mode}
+            "shop_goods": {}, "shop_prices": {"shop_1": 2}, "refresh_mode": mode, "gold": 5, "refresh_cost": 2}
 
 
 def plan():
@@ -70,6 +70,7 @@ class AutoShopTests(unittest.TestCase):
         session = Mock(stopping=False)
         session.observe.side_effect = [board(), board(), board()]
         second = market(); second["shop_slots"] = {"shop_2": "白露"}
+        second["shop_prices"] = {"shop_2": 2}
         session.shop.side_effect = [market("白露"), board(), second, board()]
         session.buy_character.return_value = {"result": "success", "evidence": {}}
         state = plan(); state["quantity"] = 2
@@ -97,6 +98,19 @@ class AutoShopTests(unittest.TestCase):
         state = plan(); state["refresh_limit"] = 0
         self.assertEqual(run(session, state)["result"], "success")
         session.refresh_shop.assert_not_called()
+
+    def test_insufficient_gold_closes_shop_to_continue(self):
+        for page in (market(mode="paid"), market("白露")):
+            with self.subTest(page=page):
+                session = Mock(stopping=False)
+                session.observe.return_value = board()
+                page["gold"] = 1
+                session.shop.side_effect = [page, board()]
+                state = plan()
+                self.assertEqual(run(session, state)["result"], "success")
+                self.assertEqual(state["refreshed"], 0)
+                session.refresh_shop.assert_not_called()
+                session.buy_character.assert_not_called()
 
     def test_stop_during_purchase_does_not_send_more_input(self):
         session = Mock(stopping=False); session.observe.return_value = board()

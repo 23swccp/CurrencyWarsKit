@@ -25,6 +25,30 @@ class SessionTests(unittest.TestCase):
     def setUp(self):
         self.session = service.Session(1, "framepool")
 
+    def test_connect_uses_selected_input_mode(self):
+        from maa.define import MaaWin32InputMethodEnum as Input, MaaWin32ScreencapMethodEnum as Capture
+
+        for mode, mouse, keyboard in (("foreground", Input.Seize, Input.Seize),
+                                      ("background", Input.SendMessageWithCursorPos, Input.PostMessage)):
+            with self.subTest(mode=mode), patch("service.init_maa"), \
+                    patch("service.windows", return_value={"windows": [{"hwnd": 1, "title": "测试"}]}), \
+                    patch("maa.controller.Win32Controller") as controller:
+                session = service.Session(1, "framepool", mode)
+                session.connect()
+                controller.assert_called_once_with(1, Capture.FramePool, mouse_method=mouse, keyboard_method=keyboard)
+                self.assertEqual(session.status()["input_mode"], mode)
+
+    def test_start_passes_input_mode_to_service_process(self):
+        with TemporaryDirectory() as directory, patch.object(service, "DIRECTORY", Path(directory)):
+            def launch(command, **kwargs):
+                ready = Path(directory) / command[command.index("--ready") + 1]
+                ready.write_text('{"result":"success"}', encoding="utf-8")
+                return Mock()
+            with patch("service.subprocess.Popen", side_effect=launch) as popen:
+                self.assertEqual(service.start(1, "framepool", "background")["result"], "success")
+            command = popen.call_args.args[0]
+            self.assertEqual(command[command.index("--input") + 1], "background")
+
     def test_navigate_forwards_boss_stop(self):
         with patch("flow.navigation.Navigator") as navigator:
             navigator.return_value.run.return_value = {"result": "success", "screen": "首领信息"}
@@ -162,7 +186,7 @@ class HttpTests(unittest.TestCase):
 
     def test_every_cli_command_has_a_route(self):
         commands = {"status", "battle-result", "stop", "resync", "screenshot", "navigate", "observe",
-                    "prepare", "overlay", "rewards", "reroll", "native-reroll", "opening-partner", "opening-affix", "opening-judge"}
+                    "prepare", "overlay", "rewards", "reroll", "native-reroll", "opening-partner", "opening-affix", "opening-judge", "opening-run"}
         actions = {"click", "drag", "press", "move", "collect", "start-battle", "continue-battle",
                    "environment", "environment-priority", "strategy-refresh", "strategy-choose", "protagonist-open",
                    "protagonist-character", "protagonist-aura", "protagonist-refresh",
@@ -485,13 +509,44 @@ class HttpTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_start_selects_input_mode(self):
+        for extra, expected in (([], "foreground"), (["--input", "background"], "background")):
+            with self.subTest(mode=expected), patch.object(sys, "argv", ["cw", "start", "--hwnd", "1", *extra]), \
+                    patch("cw.output"), patch("service.start", return_value={"result": "success"}) as start:
+                self.assertEqual(cw.main(), 0)
+                start.assert_called_once_with(1, "framepool", expected)
+
+    def test_background_rejects_screen_capture(self):
+        with patch.object(sys, "argv", ["cw", "start", "--hwnd", "1", "--input", "background", "--method", "screendc"]), \
+                patch("sys.stderr") as stderr, patch("service.start") as start, \
+                self.assertRaises(SystemExit) as error:
+            cw.main()
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("后台输入须使用 framepool 或 printwindow 截图", "".join(c.args[0] for c in stderr.write.call_args_list))
+        start.assert_not_called()
+
+    def test_opening_run_sends_validated_plan(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        plan = {"version": 1, "name": "测试", "nodes": {
+            "start": {"kind": "start", "next": "keep"}, "keep": {"kind": "keep"}}}
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "plan.json"
+            path.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+            with patch.object(sys, "argv", ["cw", "opening-run", str(path)]), \
+                    patch.object(service, "INFO", Mock()), patch("cw.output"), \
+                    patch("service.request", return_value={"result": "success"}) as request:
+                self.assertEqual(cw.main(), 0)
+        request.assert_called_once_with("opening-run", data={"plan": plan})
+
     def test_native_reroll_command_sends_options(self):
         with patch.object(sys, "argv", ["cw", "native-reroll", "--until-node", "2-3", "--affix", "后台"]), \
                 patch.object(service, "INFO", Mock()), patch("cw.output"), \
                 patch("service.request", return_value={"result": "success"}) as request:
             self.assertEqual(cw.main(), 0)
         request.assert_called_once_with("native-reroll", data={"node": "2-3", "affix": "后台", "environment": "",
-                                                               "minimum": 0, "attempts": 1})
+                                                               "minimum": 0, "attempts": 1,
+                                                               "character": "", "quantity": 1, "refresh_limit": 0})
 
     def test_reroll_command_uses_same_native_options(self):
         with patch.object(sys, "argv", ["cw", "reroll", "--until-node", "2-3", "--affix", "后台"]), \
@@ -499,7 +554,8 @@ class CliTests(unittest.TestCase):
                 patch("service.request", return_value={"result": "success"}) as request:
             self.assertEqual(cw.main(), 0)
         request.assert_called_once_with("reroll", data={"node": "2-3", "affix": "后台", "environment": "",
-                                                       "minimum": 0, "attempts": 1})
+                                                       "minimum": 0, "attempts": 1,
+                                                       "character": "", "quantity": 1, "refresh_limit": 0})
 
     def test_both_reroll_commands_reject_invalid_conditions_before_request(self):
         for command in ("reroll", "native-reroll"):

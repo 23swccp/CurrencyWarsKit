@@ -38,6 +38,12 @@ def run(session, plan=None):
                    if name and normalize(name) == normalize(plan["character"]) and slot not in shop["shop_goods"]]
         if offered and plan["bought"] < plan["quantity"]:
             slot = offered[0]
+            price = shop["shop_prices"][slot]
+            # 防：目标价格漏读，不能判断能否购买。
+            if price is None:
+                return {**shop, "result": "uncertain", "message": "目标角色价格待确认"}
+            if shop["gold"] < price:
+                return session.shop("closed")
             bought = session.buy_character(slot, shop["shop_slots"][slot])
             if bought["result"] != "success":
                 return bought
@@ -70,6 +76,8 @@ def run(session, plan=None):
         if plan["bought"] >= plan["quantity"] or plan["refreshed"] >= plan["refresh_limit"]:
             return session.shop("closed")
         mode = shop["refresh_mode"]
+        if mode == "paid" and shop["gold"] < shop["refresh_cost"]:
+            return session.shop("closed")
         shop = session.refresh_shop(expected_mode=mode)
         if shop["result"] == "success":
             plan["refreshed"] += 1

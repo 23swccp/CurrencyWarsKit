@@ -13,7 +13,7 @@ SAMPLES = ASSETS.parent / "equipment_samples"
 class Equipment:
     def __init__(self):
         paths = sorted(ASSETS.glob("*.png"))
-        samples = sorted(SAMPLES.glob("*.png"))
+        samples = sorted(SAMPLES.rglob("*.png"))
         self.paths = paths + [ASSETS / path.name for path in samples]
         vectors = np.stack([np.asarray(Image.open(path).convert("RGB").resize((60, 60)),
                                        dtype=np.float32).ravel() for path in paths + samples])

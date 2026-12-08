@@ -288,6 +288,9 @@ class Preparation(Recognition):
         self.load_ocr()
         texts = {name: self.text(image, name, roi) for name, roi in NUMBERS.items()
                  if name != "experience_cost"}
+        # 防：实机金币 9 连同图标被 OCR 读成 >9，放大同一区域重新识别。
+        if not re.fullmatch(r"[0-9]+", re.sub(r"\s+", "", texts["gold"])):
+            texts["gold"] = self.enlarged_text(image, "gold", NUMBERS["gold"])
         # 防：经验费用是按钮角落的小字，等级 8、9 时直接认会读空，放大后再认。
         texts["experience_cost"] = self.enlarged_text(image, "experience_cost", NUMBERS["experience_cost"])
         return parse_numbers(texts)

@@ -20,6 +20,16 @@ def texts(**changes):
 
 
 class NumberTests(unittest.TestCase):
+    def test_gold_with_icon_in_saved_live_frame(self):
+        path = Path(__file__).parent / "fixtures" / "preparation" / "gold-nine-icon.png"
+        with Image.open(path) as source:
+            crop = np.asarray(source.convert("RGB"))[:, :, ::-1].copy()
+        image = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        image[895:950, 1625:1710] = crop
+        reader = Preparation()
+        self.addCleanup(reader.close)
+        self.assertEqual(reader.numbers(image)["gold"], 9)
+
     def test_health_from_saved_preparation_frames(self):
         fixtures = Path(__file__).parent / "fixtures" / "preparation"
         reader = Preparation()

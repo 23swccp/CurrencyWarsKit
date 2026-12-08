@@ -23,6 +23,9 @@ CONTINUE = (960, 965)
 OPTIONS = ((440, 530), (960, 530), (1480, 530))
 CONFIRM = (960, 984)
 DISMISS_INTRO = (100, 1000)
+START_PAGE_ATTEMPTS = 3
+START_PAGE_INTERVAL = 0.5
+HOME_START_ATTEMPTS = 3
 
 
 class NavigationStopped(RuntimeError):
@@ -32,11 +35,12 @@ class NavigationStopped(RuntimeError):
 
 
 class Navigator:
-    def __init__(self, session):
+    def __init__(self, session, *, preserve_on_timeout=False):
         from game.equipment import Equipment
         self.session = session
         self.clicked = False
         self.stop_at_boss = False
+        self.preserve_on_timeout = preserve_on_timeout
         self.equipment = Equipment()
         self.resource = Resource()
         if not self.resource.use_cpu() or not self.resource.post_ocr_model(MODEL).wait().succeeded:
@@ -70,8 +74,42 @@ class Navigator:
         image = self.capture_image()
         return self.texts(image, (1250, 900, 640, 145)), self.texts(image, (40, 130, 490, 410))
 
+    def opening_start_page(self):
+        """限次识别起点，每次判断使用同一帧。"""
+        for attempt in range(START_PAGE_ATTEMPTS):
+            # 防：识别等待期间用户停止服务，不再发起后续截图和识别。
+            if self.session.stopping:
+                return {"result": "failed", "message": "服务正在停止"}
+            image = self.capture_image()
+            button = self.texts(image, (1250, 900, 640, 145))
+            header = self.texts(image, (40, 70, 300, 145))
+            modes = self.texts(image, (40, 130, 490, 410))
+            boss = self.texts(image, (450, 170, 270, 65))
+            matches = []
+            if (any("货币战争" in text for text in header)
+                    and any("开始" in text and "货币战争" in text for text in button)):
+                matches.append("货币战争首页")
+            if (any("标准博弈" in text for text in modes)
+                    and any("进入标准博弈" in text or "进入超频博弈" in text for text in button)):
+                matches.append("模式选择")
+            if (any("".join(text.split()) == "本场对局首领" for text in boss)
+                    and any("下一步" in text for text in button)):
+                matches.append("首领信息")
+            # 防：同一帧命中多个页面标志，无法确定应使用哪组操作。
+            if len(matches) == 1:
+                return {**self.session.save_image(image), "result": "success", "screen": matches[0],
+                        "buttons": button, "modes": modes}
+            # 防：实机页面或 OCR 尚未就绪，限次重读而不发送输入。
+            if attempt + 1 < START_PAGE_ATTEMPTS:
+                sleep(START_PAGE_INTERVAL)
+        return {**self.session.save_image(image), "result": "uncertain", "screen": "未知",
+                "buttons": button, "modes": modes, "message": f"已识别 {START_PAGE_ATTEMPTS} 次，开局页面未确认"}
+
     def click(self, x, y):
         from game.input import InputUncertain
+        # 防：节点方案在导航识别期间收到停止请求，不再点击。
+        if self.preserve_on_timeout and self.session.stopping:
+            raise NavigationStopped({"result": "failed", "message": "服务正在停止"})
         # 防：点击失败时游戏可能已收到输入。
         self.clicked = True
         if not self.session.controller.post_click(x, y).wait().succeeded:
@@ -97,21 +135,64 @@ class Navigator:
             raise
 
     def navigate(self):
-        button, modes = self.observe()
-        if any("下一步" in t for t in button):
+        if self.preserve_on_timeout:
+            page = self.opening_start_page()
+            # 防：识别起点与发起导航之间页面发生变化，不按旧页面坐标操作。
+            if page["result"] != "success":
+                return page
+            if page["screen"] == "首领信息":
+                return self.opening()
+            button, modes = page["buttons"], page["modes"]
+        else:
+            button, modes = self.observe()
+        if not self.preserve_on_timeout and any("下一步" in t for t in button):
             return self.opening()
-        if any("开始对局" in t for t in button):
+        if not self.preserve_on_timeout and any("开始对局" in t for t in button):
             return self.reset_rank()
-        if any("开始" in t and "货币战争" in t for t in button):
-            self.click(*START)
-            deadline = monotonic() + 8
-            while True:
-                button, modes = self.observe()
-                if any("标准博弈" in t for t in modes):
+        if ((self.preserve_on_timeout and page["screen"] == "货币战争首页")
+                or (not self.preserve_on_timeout and any("开始" in t and "货币战争" in t for t in button))):
+            for attempt in range(HOME_START_ATTEMPTS if self.preserve_on_timeout else 1):
+                self.click(*START)
+                deadline = monotonic() + 8
+                mode_confirmed = False
+                while True:
+                    # 防：等待页面时收到停止请求，不再继续识别或发输入。
+                    if self.preserve_on_timeout and self.session.stopping:
+                        return {"result": "failed", "message": "服务正在停止"}
+                    button, modes = self.observe()
+                    if any("标准博弈" in t for t in modes):
+                        if not self.preserve_on_timeout:
+                            mode_confirmed = True
+                            break
+                        # 防：实机过渡期间模式文字可能先于按钮出现，核对完整页面后再操作。
+                        page = self.opening_start_page()
+                        if page["result"] != "success":
+                            return page
+                        if page["screen"] == "模式选择":
+                            button, modes = page["buttons"], page["modes"]
+                            mode_confirmed = True
+                            break
+                        if page["screen"] == "首领信息":
+                            return self.opening()
+                        button, modes = page["buttons"], page["modes"]
+                    if monotonic() >= deadline:
+                        break
+                    sleep(0.3)
+                if mode_confirmed:
                     break
-                if monotonic() >= deadline:
+                if not self.preserve_on_timeout:
                     self.timeout("未能确认模式选择页面")
-                sleep(0.3)
+                page = self.opening_start_page()
+                if page["result"] != "success":
+                    return page
+                if page["screen"] == "模式选择":
+                    button, modes = page["buttons"], page["modes"]
+                    break
+                if page["screen"] == "首领信息":
+                    return self.opening()
+                # 防：实机点击后仍在首页，确认同一界面后限次重试。
+                if attempt + 1 == HOME_START_ATTEMPTS:
+                    return {**page, "result": "uncertain", "message": f"首页开始按钮点击 {HOME_START_ATTEMPTS} 次后仍未进入模式选择"}
         if not any("标准博弈" in t for t in modes):
             image = self.capture_image()
             if any("投资环境" in t for t in self.texts(image, (850, 65, 240, 75))):
@@ -144,6 +225,13 @@ class Navigator:
             sleep(0.3)
 
     def timeout(self, message):
+        if self.preserve_on_timeout:
+            image = self.capture_image()
+            texts = self.texts(image, (35, 55, 1850, 980))
+            # 防：导航超时后界面可能已变化，保留当前页面供核对，不再按键。
+            raise NavigationStopped({**self.session.save_image(image), "result": "uncertain",
+                                     "screen": current_screen(texts), "texts": texts, "needs_ai": True,
+                                     "message": f"{message}；已保留当前页面"})
         from game.input import KEYS, execute
 
         def capture_after_escape():
@@ -262,9 +350,31 @@ class Navigator:
         if not any("".join(text.split()) == "本场对局首领"
                    for text in self.texts(image, (450, 170, 270, 65))):
             return {**self.session.save_image(image), "result": "uncertain", "message": "未确认首领信息页"}
-        rows = self.texts(image, (30, 930, 1170, 100))
         names = {entry["name"] for entry in catalog()}
-        found, _ = read_affixes({"observed": rows, "complete": False}, names)
+        deadline = monotonic() + 8
+        attempts = 0
+        while True:
+            rows = self.texts(image, (30, 930, 1170, 100))
+            found, _ = read_affixes({"observed": rows, "complete": False}, names)
+            attempts += 1
+            # 防：其他词条先出现或目标被遮挡时，继续识别目标而不是立即停止。
+            resolved = bool(found)
+            for branch in branches:
+                if branch["target"] not in found:
+                    resolved = False
+                    break
+                if branch["mode"] == "present":
+                    break
+            if resolved or attempts >= 3 or monotonic() >= deadline:
+                break
+            sleep(0.3)
+            if self.session.stopping:
+                return {"result": "failed", "message": "服务正在停止"}
+            image = self.capture_image()
+            # 防：重读期间离开首领页时，不能继续把该帧当作词条结果。
+            if not any("".join(text.split()) == "本场对局首领"
+                       for text in self.texts(image, (450, 170, 270, 65))):
+                return {**self.session.save_image(image), "result": "uncertain", "message": "未确认首领信息页"}
         result = {**self.session.save_image(image), "screen": "首领信息", "affixes": sorted(found),
                   "affix_texts": rows}
         for index, branch in enumerate(branches):
@@ -275,6 +385,33 @@ class Navigator:
                 return {**result, "result": "success", "branch": index,
                         "message": f"首领词条命中第 {index + 1} 条条件"}
         return {**result, "result": "success", "branch": "otherwise", "message": "首领词条走其他情况"}
+
+    def dismiss_adventure_intro(self):
+        image = self.capture_image()
+        title = self.texts(image, (700, 450, 250, 70))
+        prompt = self.texts(image, (820, 680, 300, 65))
+        if not any("本局奇遇" in "".join(text.split()) for text in title) or not any(
+                "点击空白处继续" in "".join(text.split()) for text in prompt):
+            return None
+        # 防：识别介绍期间收到停止请求，不再关闭弹窗。
+        if self.session.stopping:
+            return {**self.session.save_image(image), "result": "failed", "message": "服务正在停止"}
+        task = "DismissAdventureIntro"
+        pipeline = {task: {"recognition": {"type": "OCR", "param": {
+            "expected": ["点击空白处继续"], "roi": [820, 680, 300, 65]}},
+            "action": {"type": "Click", "param": {"target": [960, 705, 1, 1]}},
+            "post_delay": 300, "timeout": 8000, "next": ["AdventurePreparation"]},
+            "AdventurePreparation": {"recognition": {"type": "OCR", "param": {
+                "expected": ["备战阶段"], "roi": [390, 20, 150, 75]}}}}
+        self.clicked = True
+        job = run_pipeline(self.tasker, task, pipeline)
+        # 防：Pipeline 未完成时点击可能已发送，保留节点详情和现场。
+        if not job.succeeded:
+            detail = job.get()
+            nodes = [(node.name, node.completed) for node in detail.nodes] if detail else None
+            return {**self.session.capture(), "result": "uncertain",
+                    "message": f"奇遇介绍关闭待确认：{task}，节点：{nodes}"}
+        return {"result": "success"}
 
     def refresh_environment_count(self, image):
         text = "".join(self.texts(image, (700, 955, 155, 60)))
@@ -396,6 +533,8 @@ class Navigator:
                 return {**self.session.save_image(image), "result": "uncertain", "needs_ai": True,
                         "action": "choose_environment", "option": option, "input_sent": True,
                         "message": "已选择蓝海，随机环境页面待确认，请勿重复选择"}
+            # 防：实机随机环境文字先于确认按钮生效，揭示后立即点击未进入备战。
+            sleep(3)
             task = "ConfirmRandomEnvironment"
             pipeline = {
                 task: {"recognition": {"type": "OCR", "param": {"expected": ["确认"],

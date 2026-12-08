@@ -86,9 +86,10 @@ def clear_screenshots():
 
 
 class Session:
-    def __init__(self, hwnd, method):
+    def __init__(self, hwnd, method, input_mode="foreground"):
         self.hwnd = hwnd
         self.method = method
+        self.input_mode = input_mode
         self.controller = None
         self.title = None
         self.operation_lock = threading.Lock()
@@ -128,10 +129,14 @@ class Session:
             "screendc": MaaWin32ScreencapMethodEnum.ScreenDC,
             "printwindow": MaaWin32ScreencapMethodEnum.PrintWindow,
         }
+        mouse, keyboard = {
+            "foreground": (MaaWin32InputMethodEnum.Seize, MaaWin32InputMethodEnum.Seize),
+            "background": (MaaWin32InputMethodEnum.SendMessageWithCursorPos, MaaWin32InputMethodEnum.PostMessage),
+        }[self.input_mode]
         controller = Win32Controller(
             self.hwnd, methods[self.method],
-            mouse_method=MaaWin32InputMethodEnum.Seize,
-            keyboard_method=MaaWin32InputMethodEnum.Seize,
+            mouse_method=mouse,
+            keyboard_method=keyboard,
         )
         if not controller.post_connection().wait().succeeded:
             raise RuntimeError(f"连接窗口 {self.hwnd} 失败")
@@ -147,7 +152,7 @@ class Session:
                 "result": "success",
                 "status": "stopping" if self.stopping else "busy" if self.operation else "idle",
                 "pid": os.getpid(), "hwnd": self.hwnd, "title": self.title,
-                "connected": self.controller is not None, "method": self.method,
+                "connected": self.controller is not None, "method": self.method, "input_mode": self.input_mode,
                 "operation": self.operation, "error": self.error,
                 "overlay": overlay is not None,
                 "overlay_status": overlay.status() if overlay is not None else {
@@ -567,6 +572,11 @@ def native_reroll(session, data):
     return session.run("native-reroll", lambda: run(session, data))
 
 
+def opening_run(session, data):
+    from flow.opening_run import run
+    return session.run("opening-run", lambda: run(session, data["plan"]))
+
+
 def navigate(session, data):
     from flow.navigation import Navigator
 
@@ -716,6 +726,7 @@ ROUTES = {
     "/auto-advance": auto_advance,
     "/opening-partner": opening_partner,
     "/opening-affix": opening_affix,
+    "/opening-run": opening_run,
     "/opening-judge": opening_judge,
     "/observe": lambda session, data: session.run("observe", session.observe),
     "/strategy-refresh": strategy("refresh"),
@@ -797,7 +808,7 @@ def request(command, info=None, data=None):
                     "strategy-choose", "prepare", "continue-battle", "settle"}
         or command.startswith(("protagonist", "supply", "encounter", "tea-break"))
     ) else 30
-    if command in {"reroll", "native-reroll"}:
+    if command in {"reroll", "native-reroll", "opening-run"}:
         timeout = None  # 刷局跨多场战斗，由 stop 中止。
     if command == "withdraw":
         timeout = 240  # 等待结算及后续页面，并留出 OCR 初始化时间。
@@ -815,14 +826,14 @@ def request(command, info=None, data=None):
         raise RuntimeError("服务通信失败或超时；操作可能仍在运行，先用 status 查询状态") from error
 
 
-def start(hwnd, method):
+def start(hwnd, method, input_mode):
     DIRECTORY.mkdir(parents=True, exist_ok=True)
     ready = DIRECTORY / f"start-{uuid4().hex}.json"
     log_path = DIRECTORY / "service.log"
     with log_path.open("ab") as log:
         process = subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), "--hwnd", str(hwnd),
-             "--method", method, "--ready", ready.name],
+             "--method", method, "--input", input_mode, "--ready", ready.name],
             stdin=subprocess.DEVNULL, stdout=log, stderr=log,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
@@ -867,7 +878,7 @@ def serve(args):
     try:
         with service_lock():
             INFO.unlink(missing_ok=True)
-            session = Session(args.hwnd, args.method)
+            session = Session(args.hwnd, args.method, args.input)
             server = None
             thread = None
             try:
@@ -889,7 +900,7 @@ def serve(args):
                         write_json(ready, {"result": "failed", "message": "启动期间收到停止请求"})
                     else:
                         write_json(ready, session.status())
-                        service_log.event("service_ready", hwnd=args.hwnd, method=args.method, pid=os.getpid())
+                        service_log.event("service_ready", hwnd=args.hwnd, method=args.method, input_mode=args.input, pid=os.getpid())
                     thread.join()
             finally:
                 if server is not None:
@@ -914,7 +925,7 @@ def serve(args):
     except ServiceBusy as error:
         write_json(ready, {"result": "busy", "message": str(error)})
     except (OSError, RuntimeError, ModuleNotFoundError) as error:
-        service_log.event("service_failed", level=logging.ERROR, error=error, hwnd=args.hwnd, method=args.method)
+        service_log.event("service_failed", level=logging.ERROR, error=error, hwnd=args.hwnd, method=args.method, input_mode=args.input)
         write_json(ready, {"result": "failed", "message": str(error)})
 
 
@@ -922,6 +933,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="CLI 内部后台服务入口")
     parser.add_argument("--hwnd", type=int, required=True)
     parser.add_argument("--method", choices=METHODS, required=True)
+    parser.add_argument("--input", choices=("foreground", "background"), required=True)
     parser.add_argument("--ready", required=True)
     sys.stderr.reconfigure(encoding="utf-8")
     with service_log.write_to(sys.stderr):

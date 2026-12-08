@@ -23,6 +23,11 @@ class AutoLineupTests(unittest.TestCase):
         self.assertEqual(next_move(scene)["target"], "back_1")
         self.assertEqual(next_move(scene)["name"], "白露")
 
+    def test_skips_character_already_deployed(self):
+        scene = board(1, 3)
+        scene["slots"]["back_1"] = {"name": "白露"}
+        self.assertEqual(next_move(scene)["source"], "bench_2")
+
     def test_fills_until_full_and_checks_each_move(self):
         first = board()
         second = board(1)
@@ -95,6 +100,52 @@ class AutoLineupTests(unittest.TestCase):
         self.assertEqual(session.move_character.call_count, 1)
         self.assertIn("auto-lineup", logs.output[0])
         self.assertIn("待确认", logs.output[0])
+
+    def test_move_waits_for_observed_transition(self):
+        initial = board(0, 1)
+        transition = board(0, 1)
+        transition["slots"]["bench_1"] = None
+        settled = board(1, 1)
+        settled["slots"].update(bench_1=None, back_1={"name": "白露"})
+        session = Mock(stopping=False)
+        session.observe.side_effect = [initial, transition, settled]
+        session.move_character.return_value = {"action": "move"}
+        with patch("flow.auto_lineup.sleep"):
+            result = fill(session)
+        self.assertEqual(result["result"], "success")
+        self.assertEqual(len(result["moves"]), 1)
+        session.move_character.assert_called_once()
+
+    def test_move_waits_for_unknown_destination_during_animation(self):
+        initial = board(0, 1)
+        transition = board(1, 1)
+        transition["slots"].update(bench_1=None, back_1={"unknown": True})
+        settled = board(1, 1)
+        settled["slots"].update(bench_1=None, back_1={"name": "白露"})
+        session = Mock(stopping=False)
+        session.observe.side_effect = [initial, transition, settled]
+        session.move_character.return_value = {"action": "move"}
+        with patch("flow.auto_lineup.sleep"):
+            result = fill(session)
+        self.assertEqual(result["result"], "success")
+        session.move_character.assert_called_once()
+        session.controller.post_click.assert_called_once()
+
+    def test_final_unknown_frame_after_deadline_clears_hover_once(self):
+        initial = board(0, 1)
+        transit = board(0, 1)
+        transit["slots"]["bench_1"] = None
+        hovered = board(1, 1)
+        hovered["slots"].update(bench_1=None, back_1={"unknown": True})
+        settled = board(1, 1)
+        settled["slots"].update(bench_1=None, back_1={"name": "白露"})
+        session = Mock(stopping=False)
+        session.observe.side_effect = [initial, transit, hovered, settled]
+        session.move_character.return_value = {"action": "move"}
+        with patch("flow.auto_lineup.sleep"), patch("flow.auto_lineup.monotonic", side_effect=[0, 1, 6]):
+            result = fill(session)
+        self.assertEqual(result["result"], "success")
+        session.controller.post_click.assert_called_once_with(1450, 800)
 
     def test_unknown_population_or_wrong_page_does_not_move(self):
         for scene in ({**board(), "deployment": {"current": None, "limit": 2}},

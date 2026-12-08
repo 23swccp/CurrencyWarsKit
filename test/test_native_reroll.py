@@ -20,6 +20,7 @@ def navigator():
                            {"screen": "投资环境"},
                            {"result": "uncertain", "input_sent": True, "message": "待确认"}]
     nav.read_affixes.return_value = {"result": "success", "screen": "首领信息", "affixes": ["后台熄火"]}
+    nav.dismiss_adventure_intro.return_value = None
     return nav
 
 
@@ -29,6 +30,36 @@ class NativeRerollTests(unittest.TestCase):
         session.observe = Mock(return_value=board())
         session.capture = Mock(return_value={"screenshot": "frame.png"})
         return session
+
+    def test_adventure_intro_is_closed_before_checking_target(self):
+        session, nav = self.session(), navigator()
+        session.observe.side_effect = [{"result": "uncertain", "screen": "备战"}, board("1-1")]
+        nav.dismiss_adventure_intro.return_value = {"result": "success"}
+        with patch("flow.native_reroll.Navigator", return_value=nav):
+            result = service.native_reroll(session, options(node="1-1"))
+        self.assertEqual(result["result"], "success")
+        nav.dismiss_adventure_intro.assert_called_once()
+
+    def test_adventure_intro_failure_stops_with_details(self):
+        session, nav = self.session(), navigator()
+        session.observe.return_value = {"result": "uncertain", "screen": "备战"}
+        nav.dismiss_adventure_intro.return_value = {"result": "uncertain", "message": "奇遇介绍关闭待确认：节点失败"}
+        with patch("flow.native_reroll.Navigator", return_value=nav), self.assertLogs("cw", level="WARNING") as logs:
+            result = service.native_reroll(session, options(node="1-1"))
+        self.assertIn("节点失败", result["message"])
+        self.assertIn("节点失败", logs.output[0])
+
+    def test_failed_random_environment_pipeline_preserves_failure_details(self):
+        session, nav = self.session(), navigator()
+        nav.run.side_effect = [{"result": "success", "screen": "首领信息"},
+                               {"screen": "投资环境"},
+                               {"result": "uncertain", "input_sent": True, "message": "随机环境确认结果待核对",
+                                "pipeline": {"succeeded": False, "nodes": [["ConfirmRandomEnvironment", False]]}}]
+        with patch("flow.native_reroll.Navigator", return_value=nav), self.assertLogs("cw", level="WARNING") as logs:
+            result = service.native_reroll(session, options())
+        self.assertEqual(result["pipeline"]["nodes"][0][0], "ConfirmRandomEnvironment")
+        self.assertIn("随机环境", logs.output[0])
+        session.observe.assert_not_called()
 
     def test_target_node_checks_user_purchase_condition(self):
         session, nav = self.session(), navigator()

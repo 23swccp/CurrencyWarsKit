@@ -49,6 +49,27 @@ class GuiTests(unittest.TestCase):
         action, args = self.cli.call_args.args
         self.assertEqual((action, args[0]), ("reroll", "native-reroll"))
 
+    def test_start_opening_uses_current_plan_snapshot(self):
+        from pathlib import Path
+        plan = {"version": 1, "name": "当前方案", "nodes": {
+            "start": {"kind": "start", "next": "keep"}, "keep": {"kind": "keep"}}}
+        self.window.opening_editor.load_plan(plan, None)
+        self.window.start_opening()
+        action, args = self.cli.call_args.args
+        self.assertEqual((action, args[0]), ("opening-run", "opening-run"))
+        path = Path(args[1])
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), plan)
+        self.window.opening_editor.plan["name"] = "修改后"
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["name"], "当前方案")
+        self.window.release_controls("opening-run")
+        self.assertFalse(path.exists())
+
+    def test_start_opening_rejects_unconnected_plan(self):
+        with patch("gui.QMessageBox.warning") as warning:
+            self.window.start_opening()
+        warning.assert_called_once()
+        self.assertNotEqual(self.cli.call_args.args[0], "opening-run")
+
     def test_quick_reroll_passes_user_character_and_limits(self):
         self.window.character.setCurrentText("白露")
         self.window.quantity.setValue(2)
