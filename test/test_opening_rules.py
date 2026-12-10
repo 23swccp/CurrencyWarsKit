@@ -1,5 +1,6 @@
 from pathlib import Path
 import json
+import os
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -46,7 +47,7 @@ class OpeningRulesTests(unittest.TestCase):
         self.assertEqual(evaluate(rule, samples, NAMES)["result"], "uncertain")
 
     def test_new_named_stages_keep_candidates_and_owned_separate(self):
-        for kind in ("partner", "character_candidate", "character_owned", "equipment_candidate", "equipment_owned"):
+        for kind in ("partner", "character_owned", "equipment_owned"):
             with self.subTest(kind=kind):
                 rule = plan()
                 rule["nodes"]["boss"] = {"kind": kind, "branches": [
@@ -127,6 +128,22 @@ class OpeningRulesTests(unittest.TestCase):
         self.assertEqual(validate(rule, NAMES, ready=False), "start")
         with self.assertRaisesRegex(ValueError, "出口未连接"):
             validate(rule, NAMES)
+
+    def test_legacy_supply_candidates_can_be_edited_but_not_run(self):
+        cli = Path(__file__).resolve().parents[1] / "tools" / "cw.py"
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "旧方案.json"
+            for kind in ("character_candidate", "equipment_candidate"):
+                with self.subTest(kind=kind):
+                    rule = plan()
+                    rule["nodes"]["boss"]["kind"] = kind
+                    self.assertEqual(validate(rule, NAMES, ready=False), "start")
+                    path.write_text(json.dumps(rule, ensure_ascii=False), encoding="utf-8")
+                    result = subprocess.run([sys.executable, cli, "opening-run", path], capture_output=True,
+                                            encoding="utf-8", timeout=10,
+                                            env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("刷开局截至 1-3 备战，请移除节点 boss", result.stderr)
 
     def test_invalid_graphs_are_rejected_at_the_file_boundary(self):
         cases = [

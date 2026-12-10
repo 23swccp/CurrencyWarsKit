@@ -1,7 +1,7 @@
 """免费次数、付费金额与单次刷新验证。"""
 
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from game.input import InputUncertain
 from screens.shop import FREE_COUNT, REFRESH_COST, REFRESH_LABEL, REFRESH, read_refresh, refresh
@@ -31,6 +31,23 @@ class RefreshReadingTests(unittest.TestCase):
         self.reader.integer.side_effect = [2, 7]
         self.assertEqual(read_refresh(self.image, self.reader), state("paid", 2, 7))
         self.assertEqual(self.reader.integer.call_args_list[0].args, (self.image, "刷新费用", REFRESH_COST))
+
+    def test_small_digits_use_enlarged_ocr(self):
+        """刷新按钮旁的费用和次数是贴着图标的小字，直接认得 '+'（12-08 实机帧 28.png）。"""
+        self.reader.text.return_value = "刷新"
+        self.reader.integer.side_effect = [3, 3]
+        read_refresh(self.image, self.reader)
+        self.assertEqual([call.kwargs for call in self.reader.integer.call_args_list],
+                         [{"enlarged": True}, {}])
+
+    def test_gold_falls_back_to_tight_region_without_enlarging(self):
+        """12-10 实机帧 22.png：金币 1 放大后被宝箱图标干扰读成 '>1|'，原区域和窄区域都能读到。"""
+        self.reader.text.return_value = "刷新"
+        self.reader.integer.side_effect = [3, None, 1]
+        result = read_refresh(self.image, self.reader)
+        self.assertEqual(result["gold"], 1)
+        self.assertEqual(self.reader.integer.call_args_list[-1].args,
+                         (self.image, "gold 窄区域", (1638, 900, 40, 45)))
 
     def test_unknown_title_does_not_infer_price_from_the_number(self):
         self.reader.text.return_value = "1"

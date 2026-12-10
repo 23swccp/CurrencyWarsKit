@@ -39,6 +39,16 @@ def environment_patterns(expression):
 
 
 def run(session, options):
+    previous = session.synthesize_equipment
+    # 防：刷开局到达目标节点就放弃对局，合成装备只会改变库存并多一条待核对分支。
+    session.synthesize_equipment = False
+    try:
+        return reroll(session, options)
+    finally:
+        session.synthesize_equipment = previous
+
+
+def reroll(session, options):
     target = tuple(map(int, options["node"].split("-")))
     for attempt in range(1, options["attempts"] + 1):
         plan = ({"character": options["character"], "quantity": options["quantity"],
@@ -124,8 +134,8 @@ def run(session, options):
         else:
             decision, message = checkpoint(scene, target, options["minimum"])
         while decision == "advance" and not session.stopping:
-            scene = (advance(session, start_node=scene["node"], plan=plan) if plan is not None
-                     else advance(session, start_node=scene["node"]))
+            scene = advance(session, start_node=scene["node"], plan=plan,
+                            equipment=options.get("equipment") or None)
             if scene["result"] == "success" and scene["screen"] in {"补给", "遭遇", "投资策略"}:
                 scene = resolve(session, scene)
             if scene["result"] != "success":

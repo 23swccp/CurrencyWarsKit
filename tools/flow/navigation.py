@@ -26,6 +26,7 @@ DISMISS_INTRO = (100, 1000)
 START_PAGE_ATTEMPTS = 3
 START_PAGE_INTERVAL = 0.5
 HOME_START_ATTEMPTS = 3
+MODE_BUTTON_ATTEMPTS = 3
 
 
 class NavigationStopped(RuntimeError):
@@ -198,6 +199,17 @@ class Navigator:
             if any("投资环境" in t for t in self.texts(image, (850, 65, 240, 75))):
                 return self.read_environment(image)
             return {**self.session.save_image(image), "result": "uncertain", "message": "未能确认模式选择页面"}
+        if any("进入标准博弈" in t for t in button):
+            return self.enter_rank()
+        # 防：实机过渡期间左侧模式文字先出现、右下按钮尚未渲染（12-10 实机帧 2.png），
+        # 限次重读同一页面后再判定，不把动画中间帧当作模式未知。
+        for _ in range(MODE_BUTTON_ATTEMPTS):
+            if any("进入标准博弈" in t or "进入超频博弈" in t for t in button):
+                break
+            sleep(0.3)
+            button, modes = self.observe()
+            if not any("标准博弈" in t for t in modes):
+                break
         if any("进入标准博弈" in t for t in button):
             return self.enter_rank()
         # 防：模式按钮文字漏读。
@@ -436,7 +448,9 @@ class Navigator:
             image = self.capture_image()
             count = self.refresh_environment_count(image)
             if count == before - 1:
-                return image, None
+                # 实机刷新次数先于新卡片更新，等待动画后重新截图。
+                sleep(1)
+                return self.capture_image(), None
             # 防：刷新后的次数未读出或未减少，不能重复点击。
             if monotonic() >= deadline:
                 return image, "投资环境刷新后的剩余次数待确认"
@@ -448,20 +462,30 @@ class Navigator:
 
         image = self.capture_image()
         refresh_sent = False
+        after_refresh = False
         matchers = [re.compile(target) for target in targets] if regex else None
         while True:
-            # 防：当前不在三卡投资环境页时，卡片坐标不能用于选择。
-            if not any("投资环境" in value for value in self.texts(image, (850, 65, 240, 75))):
-                return {**self.session.save_image(image), "result": "uncertain", "input_sent": False, "refresh_sent": refresh_sent,
-                        "message": "当前未确认投资环境页面"}
-            names = []
-            for x, y, width, _ in CARDS:
-                titles = self.texts(image, (x, y, width, 34))
-                # 防：标题漏读时无法判断更高优先级的目标是否存在。
-                if len(titles) != 1 or not normalize(titles[0]):
-                    return {**self.session.save_image(image), "result": "uncertain", "input_sent": False, "refresh_sent": refresh_sent,
-                            "message": "投资环境候选名称未读全"}
-                names.append(normalize(titles[0]))
+            # 防：实机刷新次数先于卡片出现，限次重读，不重复发送刷新。
+            for read_attempt in range(3 if after_refresh else 1):
+                page = any("投资环境" in value for value in self.texts(image, (850, 65, 240, 75)))
+                names = []
+                if page:
+                    for x, y, width, _ in CARDS:
+                        titles = self.texts(image, (x, y, width, 34))
+                        if len(titles) != 1 or not normalize(titles[0]):
+                            break
+                        names.append(normalize(titles[0]))
+                if len(names) == len(CARDS):
+                    break
+                if self.session.stopping:
+                    return {**self.session.save_image(image), "result": "failed", "input_sent": False,
+                            "refresh_sent": refresh_sent, "message": "服务正在停止"}
+                if not after_refresh or read_attempt == 2:
+                    return {**self.session.save_image(image), "result": "uncertain", "input_sent": False,
+                            "refresh_sent": refresh_sent, "message": "投资环境候选名称未读全" if page else "当前未确认投资环境页面"}
+                sleep(0.7)
+                image = self.capture_image()
+            after_refresh = False
             for index, target in enumerate(targets):
                 matches = ([i for i, name in enumerate(names) if matchers[index].search(name)]
                            if regex else [i for i, name in enumerate(names) if name == normalize(target)])
@@ -494,6 +518,7 @@ class Navigator:
                 return {**self.session.save_image(refreshed), "result": "uncertain", "input_sent": False, "refresh_sent": refresh_sent,
                         "message": error}
             image = refreshed
+            after_refresh = True
 
     def choose_environment(self, option, expected=None):
         from screens.environment import CARDS, REVEAL_CONFIRM, random_reveal

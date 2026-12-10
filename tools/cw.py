@@ -22,6 +22,23 @@ def window_handle(value):
     return handle
 
 
+def equipment_ids(text, names):
+    """把逗号分隔的图鉴名称或素材 ID 转成素材 ID。返回 (可用, 无法识别)。"""
+    reverse = {name: key for key, name in names.items()}
+    resolved, unknown = [], []
+    for token in text.replace("，", ",").split(","):
+        key = token.strip()
+        if not key:
+            continue
+        if key in names:
+            resolved.append(key)
+        elif key in reverse:
+            resolved.append(reverse[key])
+        else:
+            unknown.append(key)
+    return resolved, unknown
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
@@ -56,6 +73,7 @@ def main():
     native.add_argument("--character", default="", help="需要购买的目标角色")
     native.add_argument("--quantity", type=int, default=1, help="每局需要成功购买的数量")
     native.add_argument("--refresh-limit", type=int, default=0, help="每局商店刷新次数上限")
+    native.add_argument("--equipment", default="", help="已获得装备：武装箱出现时优先选择，逗号分隔，可写图鉴中文名或素材 ID")
     opening = commands.add_parser("opening-check", help="离线校验节点式开局方案，可用样本演练")
     opening.add_argument("plan", help="方案 JSON 文件")
     opening.add_argument("--sample", help="词条识别样本 JSON 文件")
@@ -110,6 +128,7 @@ def main():
     reward.add_argument("--option", required=True, type=int, choices=range(1, 5))
     priority = actions.add_parser("armament-priority", help="按装备 ID 的顺序选择武装箱选项")
     priority.add_argument("--equipment", nargs="+", required=True, help="装备 ID，按优先级从高到低排列")
+    actions.add_parser("armament-close", help="关闭武装箱选择面板并保留箱子")
     special = actions.add_parser("special-use", help="对角色使用特殊道具")
     special.add_argument("--item", choices=("privilege", "luck"), required=True)
     special.add_argument("--target", choices=[f"{area}_{i}" for area, count in (("front", 4), ("back", 7)) for i in range(1, count + 1)], required=True)
@@ -178,6 +197,13 @@ def main():
                     re.compile(pattern)
                 except re.error as error:
                     native.error(f"筛选表达式无效：{error}")
+        # 防：装备名或素材 ID 不在图鉴中时，武装箱永远选不到它。
+        if args.equipment:
+            from game.equipment import equipment_names
+            resolved, unknown = equipment_ids(args.equipment, equipment_names())
+            if not resolved or unknown:
+                native.error(f"武装箱装备须为图鉴中的名称或素材 ID：{'、'.join(unknown) or '空'}")
+            args.equipment = resolved
     # 防：ScreenDC 截取屏幕可见内容，遮挡时不能作为后台截图。
     if args.command == "start" and args.input == "background" and args.method == "screendc":
         start.error("后台输入须使用 framepool 或 printwindow 截图")
@@ -289,7 +315,7 @@ def main():
                               "protagonist-confirm": (), "protagonist-character": ("slot",),
                               "protagonist-aura": ("option",), "protagonist-refresh": ("option",),
                               "armament-open": ("slot",), "armament-choose": ("option",),
-                              "armament-priority": ("equipment",),
+                              "armament-priority": ("equipment",), "armament-close": (),
                               "special-use": ("item", "target"), "special-choose": ("option",),
                               "buy": ("slot",),
                               "buy-experience": ("xp",), "sell": ("source",), "shop-open": (), "shop-close": (),

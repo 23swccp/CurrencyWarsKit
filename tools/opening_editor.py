@@ -11,15 +11,18 @@ from PySide6.QtCore import QIODevice, QPointF, QRectF, QSaveFile, QSize, QTimer,
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QIcon, QKeySequence, QPainter, QPainterPath,
                            QPainterPathStroker, QPen, QPixmap, QShortcut)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
-                               QDialogButtonBox, QFileDialog, QFormLayout, QGraphicsEllipseItem,
+                               QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGraphicsEllipseItem,
                                QGraphicsItem, QGraphicsPathItem, QGraphicsRectItem, QGraphicsScene,
                                QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout,
                                QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
-                               QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QToolButton, QVBoxLayout, QWidget)
+                               QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QStackedWidget,
+                               QToolButton, QVBoxLayout, QWidget)
 
 from affix_menu import AffixList
 from flow.opening_rules import (AFFIX_DIR, ENVIRONMENT_DIR, JUDGMENTS, LABELS, catalog, environment_catalog,
                                 evaluate, exits, layers, read_json, validate)
+from game.equipment import equipment_names
+from game.traits import roster
 from gui_style import DARK_STYLE
 
 
@@ -30,8 +33,20 @@ ACTIVE = "#70cfaa"
 PENDING = "#edb76d"
 SELECTED = "#b6a5ff"
 CARD_BACKGROUND = "#303643"
-JUDGMENTS_MENU = ("affix", "environment", "environment_select", "partner",
-                  "character_candidate", "character_owned", "equipment_candidate", "equipment_owned")
+JUDGMENTS_MENU = ("affix", "environment", "environment_select", "partner", "character_owned", "equipment_owned")
+NODE_DESCRIPTIONS = {
+    "start": "沿连线开始筛选",
+    "affix": "检查首领信息页显示的开局词条",
+    "partner": "检查首领信息页显示的奇遇伙伴",
+    "environment": "检查投资环境页的三个候选",
+    "environment_select": "按条件选择投资环境，未命中时尝试刷新",
+    "character_owned": "检查备战槽位里是否已有目标角色",
+    "equipment_owned": "检查可见库存里是否有目标装备",
+    "character_candidate": "旧方案的补给角色条件，刷局时不可用",
+    "equipment_candidate": "旧方案的补给装备条件，刷局时不可用",
+    "keep": "保留本局，停止刷取",
+    "restart": "放弃本局，开始下一局",
+}
 MODE_LABELS = {
     "affix": {"present": "词条包含", "absent": "词条不含"},
     "environment": {"present": "候选包含", "absent": "候选不含"},
@@ -42,10 +57,6 @@ MODE_LABELS = {
     "equipment_candidate": {"present": "候选包含", "absent": "候选不含"},
     "equipment_owned": {"present": "已获得", "absent": "未获得"},
 }
-
-
-def branch_label(kind, branch):
-    return f"{MODE_LABELS[kind][branch['mode']]} {branch['target']}"
 
 
 def card_size(node):
@@ -111,13 +122,13 @@ def environment_icon(entry):
 
 
 class Port(QGraphicsEllipseItem):
-    def __init__(self, card, key, y):
-        super().__init__(-7, -7, 14, 14, card)
+    def __init__(self, card, key, y, connected):
+        super().__init__(-10, -10, 20, 20, card)
         self.key = key
         self.setPos(card.rect().width(), y)
         self.setBrush(QColor(CARD_BACKGROUND))
-        self.setPen(QPen(QColor(WIRE), 1.5))
-        self.setToolTip("拖到目标节点，或单击查看出口选项")
+        self.setPen(QPen(QColor(WIRE if connected else PENDING), 2))
+        self.setToolTip("拖到目标节点连接，或单击查看出口选项" if connected else "未连接：拖到目标节点，或单击查看出口选项")
         self.setCursor(Qt.CursorShape.CrossCursor)
 
 
@@ -229,6 +240,7 @@ class Card(QGraphicsRectItem):
         super().__init__(0, 0, width, height)
         self.editor, self.node_id = editor, node_id
         self.kind, self.trace, self.pending = node["kind"], trace, pending
+        self.drop_highlight = False
         self.ports = {}
         self.setPos(*position)
         accent = {"keep": ACTIVE, "restart": "#f38a88"}.get(node["kind"], SELECTED)
@@ -253,14 +265,14 @@ class Card(QGraphicsRectItem):
             AddCondition(self)
         for i, (port, target) in enumerate(exits(node)):
             if node["kind"] == "start":
-                self.ports[port] = Port(self, port, height / 2)
+                self.ports[port] = Port(self, port, height / 2, target is not None)
                 if target is None:
                     AddNext(self, port, 40)
                 continue
             y = HEADER + i * ROW + (30 if not node["branches"] else 0)
             if isinstance(port, int):
                 branch = node["branches"][port]
-                label = branch_label(node["kind"], branch)
+                label = editor.branch_label(node["kind"], branch)
                 displayed = QFontMetricsF(QFont("Microsoft YaHei", 10)).elidedText(
                     label, Qt.TextElideMode.ElideRight, width - (150 if target is None else 40))
                 item = self.text(displayed, 15, y + 6)
@@ -268,14 +280,14 @@ class Card(QGraphicsRectItem):
                     item.setToolTip(label)
             else:
                 self.text("进入流程" if port == "next" else "其他情况", 15, y + 6)
-            self.ports[port] = Port(self, port, y + 15)
+            self.ports[port] = Port(self, port, y + 15, target is not None)
             if target is None:
                 AddNext(self, port, y + 6)
 
     def paint(self, painter, option, widget=None):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        border = SELECTED if self.isSelected() else PENDING if self.pending else ACTIVE if self.trace else "#566172"
-        painter.setPen(QPen(QColor(border), 2 if self.isSelected() or self.pending or self.trace else 1))
+        border = ACTIVE if self.drop_highlight else SELECTED if self.isSelected() else PENDING if self.pending else ACTIVE if self.trace else "#566172"
+        painter.setPen(QPen(QColor(border), 3 if self.drop_highlight else 2 if self.isSelected() or self.pending or self.trace else 1))
         painter.setBrush(QColor("#394152" if self.isSelected() else CARD_BACKGROUND))
         painter.drawRoundedRect(self.rect(), 8, 8)
         painter.setPen(QPen(QColor("#566172"), 1))
@@ -300,6 +312,7 @@ class Canvas(QGraphicsView):
         super().__init__(editor.scene)
         self.editor = editor
         self.source = self.preview = None
+        self.drop_target = None
         self.panning = False
         self.minimum_scale = 0.15
         self.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -348,6 +361,17 @@ class Canvas(QGraphicsView):
             if (event.position() - self.press_point).manhattanLength() < QApplication.startDragDistance():
                 return
             self.preview = self.scene().addPath(QPainterPath(), QPen(QColor(ACTIVE), 3))
+        target = self.item_at(event, Card)
+        if target is not None and (target.kind == "start" or target is self.source.parentItem()):
+            target = None
+        if target is not self.drop_target:
+            if self.drop_target is not None:
+                self.drop_target.drop_highlight = False
+                self.drop_target.update()
+            self.drop_target = target
+            if target is not None:
+                target.drop_highlight = True
+                target.update()
         self.preview.setPath(wire(self.source.scenePos(), self.mapToScene(event.position().toPoint()),
                                   self.source.parentItem().sceneBoundingRect().bottom()))
 
@@ -361,6 +385,10 @@ class Canvas(QGraphicsView):
             self.editor.expand_canvas()
             return
         source, self.source = self.source, None
+        if self.drop_target is not None:
+            self.drop_target.drop_highlight = False
+            self.drop_target.update()
+            self.drop_target = None
         node_id, port = source.parentItem().node_id, source.key
         if self.preview is None:
             self.editor.port_menu(node_id, port, event.globalPosition().toPoint())
@@ -401,6 +429,7 @@ class Editor(QMainWindow):
         self.environment_icons = {name: environment_icon(entry) for name, entry in self.environments.items()}
         self.environment_thumbnails = {name: pixmap.scaledToHeight(31, Qt.TransformationMode.SmoothTransformation)
                                        for name, pixmap in self.environment_icons.items()}
+        self.equipment_names = equipment_names()
         self.scene = QGraphicsScene(self)
         self.scene.setBackgroundBrush(QBrush(QColor("#20242c")))
         self.canvas = Canvas(self)
@@ -456,6 +485,9 @@ class Editor(QMainWindow):
         self.preview_button.setProperty("primary", True)
 
         body = QHBoxLayout()
+        hint = QLabel("从节点右侧圆点拖到目标节点即可连线；拖到空白处可新建节点")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
         layout.addLayout(body, 1)
         body.addWidget(self.canvas, 1)
         inspector = QWidget()
@@ -466,25 +498,45 @@ class Editor(QMainWindow):
         # 防：自定义投资环境名称含富文本标记时被 QLabel 解释为格式。
         self.selection.setTextFormat(Qt.TextFormat.PlainText)
         panel.addWidget(self.selection)
+        self.node_details = QFrame()
+        self.node_details.setObjectName("nodeDetails")
+        details = QVBoxLayout(self.node_details)
+        details.setContentsMargins(9, 8, 9, 8)
+        self.node_description = QLabel()
+        self.node_description.setObjectName("nodeDescription")
+        self.node_description.setWordWrap(True)
+        details.addWidget(self.node_description)
         self.conditions = QListWidget()
+        self.conditions.setObjectName("inspectorConditions")
         self.conditions.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.conditions.model().rowsMoved.connect(self.reorder)
         self.conditions.itemDoubleClicked.connect(self.edit_branch)
+        self.condition_pages = QStackedWidget()
+        self.condition_pages.addWidget(self.conditions)
+        empty_conditions = QWidget()
+        empty_layout = QVBoxLayout(empty_conditions)
+        self.add_empty_condition = QPushButton("＋ 添加条件")
+        self.add_empty_condition.clicked.connect(self.add_branch)
+        empty_layout.addWidget(self.add_empty_condition, 0, Qt.AlignmentFlag.AlignCenter)
+        self.condition_pages.addWidget(empty_conditions)
+        details.addWidget(self.condition_pages, 1)
+        panel.addWidget(self.node_details, 1)
         self.branch_controls = QWidget()
-        branches = QVBoxLayout(self.branch_controls)
-        branches.setContentsMargins(0, 0, 0, 0)
-        branches.addWidget(self.conditions)
-        actions = QHBoxLayout()
-        branches.addLayout(actions)
-        button(actions, "加条件", self.add_branch)
+        actions = QHBoxLayout(self.branch_controls)
+        actions.setContentsMargins(0, 0, 0, 0)
+        add_condition = button(actions, "＋", self.add_branch)
+        add_condition.setToolTip("添加条件")
+        add_condition.setAccessibleName("添加条件")
         button(actions, "编辑", self.edit_branch)
-        button(actions, "删条件", self.remove_branch)
-        panel.addWidget(self.branch_controls, 1)
+        remove_condition = button(actions, "−", self.remove_branch)
+        remove_condition.setToolTip("删除条件")
+        remove_condition.setAccessibleName("删除条件")
+        panel.addWidget(self.branch_controls)
         self.run_environment_button = button(panel, "执行此环境选择", self.run_environment)
         self.run_partner_button = button(panel, "判断当前奇遇伙伴", self.run_partner)
-        self.run_affix_button = button(panel, "判断当前首领词条", self.run_affix)
         self.run_judge_button = button(panel, "判断当前角色或装备", self.run_judge)
         self.reconnect_button = button(panel, "改接目标", self.reconnect_edge)
+        self.insert_button = button(panel, "插入判断节点", self.insert_on_selected_edge)
         self.disconnect_button = button(panel, "断开连接", self.disconnect_edge)
         self.delete_button = button(panel, "删除节点", self.delete_node)
         panel.addStretch()
@@ -505,6 +557,9 @@ class Editor(QMainWindow):
         self.setStyleSheet(DARK_STYLE + """
             QGraphicsView { border: 1px solid #424a57; border-radius: 6px; }
             #editorStatus { color: #b6bfcc; }
+            QFrame#nodeDetails { background: #242831; border: 1px solid #484f5d; border-radius: 6px; }
+            #nodeDescription { color: #a8b2c2; }
+            #inspectorConditions { background: transparent; border: none; padding: 0; }
             QToolButton { border: none; background: transparent; padding: 0; }
             QToolButton:hover { background: #3b4250; border-radius: 4px; }
             QToolButton:disabled { color: #626a78; }
@@ -549,7 +604,7 @@ class Editor(QMainWindow):
             self.committed["nodes"][node_id]["position"] = self.nodes[node_id]["position"][:]
         if history_content(self.plan) != history_content(self.committed):
             self.undo_states.append(self.committed)
-            del self.undo_states[:-3]
+            del self.undo_states[:-50]
             self.redo_states.clear()
         self.committed = deepcopy(self.plan)
         self.dirty = self.plan != self.saved_plan
@@ -592,6 +647,7 @@ class Editor(QMainWindow):
         self.scene.blockSignals(True)
         # 防：重建场景会销毁端口和拖线预览的 Qt 对象。
         self.canvas.source = self.canvas.preview = None
+        self.canvas.drop_target = None
         self.scene.clear()
         steps = {step["node"]: step for step in self.trace}
         self.cards = {node_id: Card(self, node_id, node, node["position"], node_id in steps, node_id == self.pending)
@@ -669,6 +725,12 @@ class Editor(QMainWindow):
         selection = self.scene.selectedItems()
         return selection[0] if len(selection) == 1 and isinstance(selection[0], Edge) else None
 
+    def branch_label(self, kind, branch):
+        target = branch["target"]
+        if kind == "equipment_owned":
+            target = self.equipment_names.get(target, target)
+        return f"{MODE_LABELS[kind][branch['mode']]} {target}"
+
     def show_selection(self):
         node_id = self.selected()
         node = self.nodes[node_id] if node_id is not None else None
@@ -678,7 +740,7 @@ class Editor(QMainWindow):
             source = self.nodes[edge.source]
             if isinstance(edge.port, int):
                 branch = source["branches"][edge.port]
-                port = branch_label(source["kind"], branch)
+                port = self.branch_label(source["kind"], branch)
             else:
                 port = "进入流程" if edge.port == "next" else "其他情况"
             self.selection.setText(f"连接线\n{LABELS[source['kind']]} [{edge.source}] · {port}\n"
@@ -687,16 +749,23 @@ class Editor(QMainWindow):
             self.selection.setText(LABELS[node["kind"]] if node is not None else "选择节点或连接线以编辑")
         self.disconnect_button.setVisible(edge is not None)
         self.reconnect_button.setVisible(edge is not None)
+        self.insert_button.setVisible(edge is not None)
         self.delete_button.setVisible(node is not None and node["kind"] != "start")
+        self.node_description.setText(NODE_DESCRIPTIONS[node["kind"]] if node is not None else "")
+        self.condition_pages.setVisible(affix)
+        self.node_details.setSizePolicy(QSizePolicy.Policy.Preferred,
+                                        QSizePolicy.Policy.Expanding if affix else QSizePolicy.Policy.Fixed)
+        self.node_details.setVisible(node is not None)
         self.branch_controls.setVisible(affix)
         self.run_environment_button.setVisible(node is not None and node["kind"] == "environment_select" and self.host is not None)
         self.run_partner_button.setVisible(node is not None and node["kind"] == "partner" and self.host is not None)
-        self.run_affix_button.setVisible(node is not None and node["kind"] == "affix" and self.host is not None)
-        self.run_judge_button.setVisible(node is not None and node["kind"] in {"character_candidate", "character_owned", "equipment_candidate", "equipment_owned"} and self.host is not None)
+        self.run_judge_button.setVisible(node is not None and node["kind"] in {"character_owned", "equipment_owned"}
+                                         and self.host is not None)
         self.conditions.clear()
         if affix:
             for i, branch in enumerate(node["branches"], 1):
-                self.conditions.addItem(f"{i}. {branch_label(node['kind'], branch)}")
+                self.conditions.addItem(f"{i}. {self.branch_label(node['kind'], branch)}")
+            self.condition_pages.setCurrentIndex(0 if node["branches"] else 1)
 
     def changed(self, node_id=None):
         self.trace, self.pending = [], None
@@ -728,6 +797,26 @@ class Editor(QMainWindow):
         if edge is not None:
             self.port_menu(edge.source, edge.port,
                            self.reconnect_button.mapToGlobal(self.reconnect_button.rect().bottomLeft()))
+
+    def insert_on_selected_edge(self):
+        edge = self.selected_edge()
+        if edge is None:
+            return
+        menu = QMenu(self)
+        choices = {menu.addAction(f"{LABELS[kind]}（其他情况接回原目标）"): kind
+                   for kind in JUDGMENTS_MENU}
+        action = menu.exec(self.insert_button.mapToGlobal(self.insert_button.rect().bottomLeft()))
+        if action in choices:
+            point = edge.path().pointAtPercent(0.5)
+            self.insert_node(edge.source, edge.port, choices[action], point)
+
+    def insert_node(self, source, port, kind, position):
+        target = dict(exits(self.nodes[source]))[port]
+        key = self.create_node(kind, position)
+        self.nodes[key]["otherwise"] = target
+        set_exit(self.nodes[source], port, key)
+        self.changed(key)
+        self.canvas.ensureVisible(self.cards[key], 40, 40)
 
     def create_node(self, kind, position):
         key = uuid4().hex[:8]
@@ -953,20 +1042,62 @@ class Editor(QMainWindow):
         mode = QComboBox()
         for key, label in MODE_LABELS[kind].items():
             mode.addItem(label, key)
-        name = QLineEdit(current["target"] if current else "")
         if current:
             mode.setCurrentIndex(mode.findData(current["mode"]))
         layout.addRow("判断", mode)
-        layout.addRow("名称", name)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
-        ok.setEnabled(bool(name.text().strip()))
-        name.textChanged.connect(lambda value: ok.setEnabled(bool(value.strip())))
+        target = current["target"] if current else ""
+        choices = None
+        if kind in {"character_owned", "equipment_owned"}:
+            dialog.resize(420, 470)
+            names = ({name: name for name in roster()[0]} if kind == "character_owned"
+                     else self.equipment_names.copy())
+            # 防：旧方案可能含有名单以外的名称，编辑时保留原条件。
+            if current:
+                names.setdefault(target, target)
+            search = QLineEdit()
+            search.setObjectName("ownedSearch")
+            search.setPlaceholderText("搜索名称" if kind == "character_owned" else "搜索名称或装备 ID")
+            layout.addRow(search)
+            choices = QListWidget()
+            choices.setObjectName("ownedChoices")
+            layout.addRow(choices)
+            for key, label in sorted(names.items(), key=lambda item: (item[0] == item[1], item[1].casefold())):
+                item = QListWidgetItem(label)
+                item.setData(Qt.ItemDataRole.UserRole, key)
+                choices.addItem(item)
+                if key == target:
+                    choices.setCurrentItem(item)
+
+            def update_ok():
+                item = choices.currentItem()
+                ok.setEnabled(item is not None and not item.isHidden())
+
+            def filter_choices(value):
+                query = value.strip().casefold()
+                for i in range(choices.count()):
+                    item = choices.item(i)
+                    key = item.data(Qt.ItemDataRole.UserRole)
+                    item.setHidden(query not in item.text().casefold() and query not in key.casefold())
+                update_ok()
+
+            choices.currentItemChanged.connect(update_ok)
+            search.textChanged.connect(filter_choices)
+            QWidget.setTabOrder(search, choices)
+            search.setFocus()
+            update_ok()
+        else:
+            name = QLineEdit(target)
+            layout.addRow("名称", name)
+            ok.setEnabled(bool(target.strip()))
+            name.textChanged.connect(lambda value: ok.setEnabled(bool(value.strip())))
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addRow(buttons)
         if dialog.exec():
-            value = {"mode": mode.currentData(), "target": name.text().strip(),
+            target = name.text().strip() if choices is None else choices.currentItem().data(Qt.ItemDataRole.UserRole)
+            value = {"mode": mode.currentData(), "target": target,
                      "next": current["next"] if current else None}
             branches = self.nodes[node_id]["branches"]
             if index is None:
@@ -986,18 +1117,6 @@ class Editor(QMainWindow):
         args = ["opening-judge", "--kind", node["kind"], *("--branch=" + json.dumps(
             {"mode": branch["mode"], "target": branch["target"]}, ensure_ascii=False) for branch in node["branches"])]
         self.host.run_cli("opening-judge", args)
-
-    def run_affix(self):
-        branches = self.nodes[self.selected()]["branches"]
-        if not branches:
-            self.status.setText("请先添加词条条件")
-            return
-        if "opening-affix" in self.host.processes:
-            self.status.setText("首领词条判断正在执行")
-            return
-        args = ["opening-affix", *("--branch=" + json.dumps(
-            {"mode": branch["mode"], "target": branch["target"]}, ensure_ascii=False) for branch in branches)]
-        self.host.run_cli("opening-affix", args)
 
     def run_partner(self):
         node_id = self.selected()
@@ -1128,7 +1247,7 @@ class Editor(QMainWindow):
         exhausted = QCheckBox("投资环境刷新次数已用尽")
         layout.addWidget(exhausted)
         extra = {}
-        for kind in ("partner", "character_candidate", "character_owned", "equipment_candidate", "equipment_owned"):
+        for kind in ("partner", "character_owned", "equipment_owned"):
             entry = QLineEdit()
             entry.setPlaceholderText(LABELS[kind] + "，多个名称用逗号分隔")
             complete_extra = QCheckBox("已完整读取")

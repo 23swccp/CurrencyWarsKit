@@ -12,7 +12,7 @@ from game.input import ERRORS, InputUncertain, uncertain
 from game.slots import BENCH, NUMBERS
 from maa_pipeline import run_pipeline
 from screens.preparation import ASSETS
-from screens.shop import CARD_CENTERS, EMPTY_SCORE, INTERVAL, TIMEOUT, read_cards, read_refresh
+from screens.shop import CARD_CENTERS, EMPTY_SCORE, INTERVAL, TIMEOUT, read_cards, read_price, read_refresh
 
 
 OFFER = "offer.png"
@@ -21,7 +21,6 @@ TASK = "BuyCharacter"
 SOLD_TASK = "SoldOut"
 FACE = (-100, 90, 200, 180)
 SOLD_AREA = (-40, 96, 80, 200)
-PRICE = (84, 287, 31, 35)
 CLICK_Y = 200
 MATCH_SCORE = 0.9
 POST_DELAY = 1000
@@ -41,6 +40,11 @@ def gold(reader, image):
     # 防：商店展开的实机截图中单个金币数字漏读。
     text = re.sub(r"\s+", "", reader.enlarged_text(image, "金币", NUMBERS["gold"]))
     return int(text) if re.fullmatch(r"[0-9]+", text) else None
+
+
+def sold_slot(reader, image, center):
+    """目标槽是否已售空。售前和售后各取一次，用来确认售空跳变。"""
+    return reader.score(image, SOLD, region(center, SOLD_AREA)) >= EMPTY_SCORE
 
 
 def purchase(controller, image, center):
@@ -82,12 +86,16 @@ def buy(session, slot, expected_name=None):
                 "action": "buy", "slot": slot, "message": "购买角色要求商店展开"}
     center = CARD_CENTERS[int(slot.split("_")[1])-1]
     cards = read_cards(image, reader)
-    evidence = {"name": cards["shop_slots"][slot], "price": reader.integer(image, "角色售价", region(center, PRICE)),
-                "gold_before": gold(reader, image), "gold_after": None, "shop_slot_empty": None}
+    evidence = {"name": cards["shop_slots"][slot], "price": None,
+                "gold_before": None, "gold_after": None, "shop_slot_empty": None}
 
-    def rejected(result, message):
-        return {**session.save_image(image), **scene, **cards, "result": result, "needs_ai": True,
-                "action": "buy", "slot": slot, "evidence": evidence, "message": message}
+    def rejected(result, message, reason=None):
+        rejected_result = {**session.save_image(image), **scene, **cards, "result": result, "needs_ai": True,
+                           "action": "buy", "slot": slot, "evidence": evidence, "message": message}
+        # 防：只在本次拒绝有新原因时补 reason，其余拒绝路径保持原有键集。
+        if reason is not None:
+            rejected_result["reason"] = reason
+        return rejected_result
 
     # 防：售空格、非角色商品或名称漏读。
     if slot in cards["shop_empty_slots"] or slot in cards["shop_goods"] or not evidence["name"]:
@@ -95,15 +103,27 @@ def buy(session, slot, expected_name=None):
     # 防：自动策略选定商品后，当前槽位的角色已经变化。
     if expected_name is not None and evidence["name"] != expected_name:
         return rejected("failed", f"目标角色已变化：期望 {expected_name}，当前 {evidence['name']}")
-    # 防：实际售价或购前金币漏读；免费购买规则待确认。
-    if evidence["price"] is None or evidence["price"] <= 0 or evidence["gold_before"] is None:
-        return rejected("uncertain", "售价或金币待确认")
+    # 售价和金币只在确认是角色卡之后才读，避免空槽、非角色槽多做一次放大识别。
+    price = read_price(image, reader, slot, center)
+    # 防：卡底价格字号小，可能读成 0 或空；角色售价不会低于 1 费，读到 0 按未读到处理。
+    price = price if price and price > 0 else None
+    gold_before = gold(reader, image)
+    evidence.update(price=price, gold_before=gold_before)
+    # 防：实际售价或购前金币漏读；已知的一项仍先核对，两项都读不到才交回现场。
+    if price is None and gold_before is None:
+        return rejected("uncertain", "售价与金币均待确认", reason="readings_unknown")
     # 防：购前金币少于实际售价。
-    if evidence["gold_before"] < evidence["price"]:
-        return rejected("failed", "金币不足")
+    if price is not None and gold_before is not None and gold_before < price:
+        return rejected("failed", "金币不足", reason="insufficient_gold")
     # 防：备战席没有空位时新角色无处落地，先不点击。
     if not any(reader.empty(image, bench) for bench in BENCH):
         return rejected("uncertain", "备战席没有确认的空位")
+    # 防：售空判定同样依赖读卡结果，而本次改动的场景就是单帧读数不可靠。
+    # 点击前先取一次售空基线，避免把本来就已售空的槽位当成成交。
+    sold_before = sold_slot(reader, image, center)
+    evidence["shop_slot_empty_before"] = sold_before
+    if sold_before:
+        return rejected("failed", "目标槽已售空", reason="slot_already_empty")
     result = {**scene, "result": "uncertain", "needs_ai": True, "message": "购买结果待确认"}
     try:
         task = purchase(session.controller, image, center)
@@ -120,9 +140,15 @@ def buy(session, slot, expected_name=None):
             result = {**scene, "result": "uncertain", "needs_ai": True, "message": "购买结果待确认"}
             if scene["screen"] == "备战" and scene["shop"] == "open":
                 after = gold(reader, image)
-                sold = reader.score(image, SOLD, region(center, SOLD_AREA)) >= EMPTY_SCORE
+                sold = sold_slot(reader, image, center)
                 evidence.update(gold_after=after, shop_slot_empty=sold)
-                if after == evidence["gold_before"] - evidence["price"] and sold:
+                # 防：售价、购前金币或购后金币任一在本帧漏读时，按售空跳变确认成交；
+                # 三项都读到才按金币差核对，避免读不全时永远等不到确认。
+                if price is not None and gold_before is not None and after is not None:
+                    confirmed = sold and after == gold_before - price
+                else:
+                    confirmed = sold and not sold_before
+                if confirmed:
                     result.update(read_refresh(image, reader), **read_cards(image, reader), result="success",
                                   gold=after, needs_ai=False, message="已确认购买角色")
                     break

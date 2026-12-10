@@ -55,7 +55,8 @@ def fill(session):
         choice = next_move(scene)
         if choice["result"] != "move":
             return {**scene, **choice, "moves": moves}
-        moved = session.move_character(choice["source"], choice["target"])
+        moved = session.move_character(choice["source"], choice["target"],
+                                       backstage=scene.get("backstage_count"))
         # 防：移动入口可能在发送输入前因后台布局未确认而停止。
         if moved.get("action") != "move":
             return {**moved, "moves": moves}

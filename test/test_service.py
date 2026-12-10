@@ -19,6 +19,7 @@ from PIL import Image
 import service
 import service_log
 import cw
+from game.input import MOVE_DURATION
 
 
 class SessionTests(unittest.TestCase):
@@ -191,7 +192,8 @@ class HttpTests(unittest.TestCase):
                    "environment", "environment-priority", "strategy-refresh", "strategy-choose", "protagonist-open",
                    "protagonist-character", "protagonist-aura", "protagonist-refresh",
                    "protagonist-confirm", "sell", "shop-open", "shop-close", "refresh", "supply-refresh", "supply-choose",
-                   "encounter-refresh", "encounter-choose", "armament-open", "armament-choose", "armament-priority", "buy-experience",
+                   "encounter-refresh", "encounter-choose", "armament-open", "armament-choose", "armament-priority",
+                   "armament-close", "buy-experience",
                    "trail-shop-open", "trail-shop-buy", "trail-shop-close", "double-dragons",
                    "tea-break-choose", "tea-break-commission", "special-use", "special-choose", "buy", "settle", "withdraw", "auto-lineup", "auto-shop", "auto-round", "auto-advance"}
         self.assertEqual({path[1:] for path in service.ROUTES} | {"stop"}, commands | actions)
@@ -412,6 +414,13 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(result["result"], "busy")
         session.controller.post_click.assert_not_called()
 
+    def test_equipment_ids_accepts_names_ids_and_reports_unknown(self):
+        names = {"absolute_heat": "绝对热量", "aether_drill": "以太钻头"}
+        self.assertEqual(cw.equipment_ids("绝对热量,aether_drill", names),
+                         (["absolute_heat", "aether_drill"], []))
+        self.assertEqual(cw.equipment_ids("绝对热量，不存在", names), (["absolute_heat"], ["不存在"]))
+        self.assertEqual(cw.equipment_ids(" , ", names), ([], []))
+
     def test_move_drags_slots_once_and_returns_uncertain_with_snapshot(self):
         session = self.server.session
         session.image_size = (1920, 1080)
@@ -421,7 +430,7 @@ class HttpTests(unittest.TestCase):
         result = service.request("move", info=self.info, data=payload)
         self.assertEqual(result["result"], "uncertain")
         self.assertEqual(result["screenshot"], "fixture.png")
-        session.controller.post_swipe.assert_called_once_with(438, 905, 563, 905, 700)
+        session.controller.post_swipe.assert_called_once_with(438, 905, 563, 905, MOVE_DURATION)
 
     def test_move_rejects_unverified_image_size(self):
         session = self.server.session
@@ -449,7 +458,7 @@ class HttpTests(unittest.TestCase):
         result = service.request("move", info=self.info, data=payload)
         self.assertEqual(result["screenshot"], "fixture.png")
         self.assertEqual(result["result"], "uncertain")
-        session.controller.post_swipe.assert_called_once_with(960, 670, 1389, 670, 700)
+        session.controller.post_swipe.assert_called_once_with(960, 670, 1389, 670, MOVE_DURATION)
         session.controller.post_swipe.reset_mock()
 
         with Image.open(fixtures / "backstage-six.png") as band:
@@ -546,7 +555,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(cw.main(), 0)
         request.assert_called_once_with("native-reroll", data={"node": "2-3", "affix": "后台", "environment": "",
                                                                "minimum": 0, "attempts": 1,
-                                                               "character": "", "quantity": 1, "refresh_limit": 0})
+                                                               "character": "", "quantity": 1, "refresh_limit": 0, "equipment": ""})
 
     def test_reroll_command_uses_same_native_options(self):
         with patch.object(sys, "argv", ["cw", "reroll", "--until-node", "2-3", "--affix", "后台"]), \
@@ -555,7 +564,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(cw.main(), 0)
         request.assert_called_once_with("reroll", data={"node": "2-3", "affix": "后台", "environment": "",
                                                        "minimum": 0, "attempts": 1,
-                                                       "character": "", "quantity": 1, "refresh_limit": 0})
+                                                       "character": "", "quantity": 1, "refresh_limit": 0, "equipment": ""})
 
     def test_both_reroll_commands_reject_invalid_conditions_before_request(self):
         for command in ("reroll", "native-reroll"):

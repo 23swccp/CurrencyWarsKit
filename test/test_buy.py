@@ -86,6 +86,59 @@ class BuyTests(TestCase):
         self.assertEqual((result["evidence"]["gold_before"], result["evidence"]["gold_after"]), (18, 16))
         self.assertTrue(result["evidence"]["shop_slot_empty"])
 
+    def test_unreadable_price_buys_and_confirms_by_sold_slot(self):
+        session = self.session()
+        with patch("screens.buy.read_price", return_value=None):
+            result = ROUTES["/buy"](session, {"slot": "shop_3"})
+        self.assertEqual(result["result"], "success", result)
+        self.assertIsNone(result["evidence"]["price"])
+        self.assertTrue(result["evidence"]["shop_slot_empty"])
+        self.assertEqual(len(session.controller.clicks), 1)
+
+    def test_missing_price_and_gold_sends_no_click(self):
+        session = self.session()
+        with patch("screens.buy.read_price", return_value=None), patch("screens.buy.gold", return_value=None):
+            result = ROUTES["/buy"](session, {"slot": "shop_3"})
+        self.assertEqual(result["result"], "uncertain")
+        self.assertEqual(result["reason"], "readings_unknown")
+        self.assertEqual(session.controller.clicks, [])
+
+    def test_zero_price_is_treated_as_unread(self):
+        session = self.session()
+        with patch("screens.buy.read_price", return_value=0), patch("screens.buy.gold", return_value=20):
+            result = ROUTES["/buy"](session, {"slot": "shop_3"})
+        self.assertEqual(result["result"], "success", result)
+        self.assertIsNone(result["evidence"]["price"])
+
+    def test_already_sold_slot_with_read_name_sends_no_click(self):
+        session = self.session()
+        cards = {"shop_slots": {f"shop_{i}": "白露" for i in range(1, 6)},
+                 "shop_stars": {f"shop_{i}": 1 for i in range(1, 6)},
+                 "shop_prices": {f"shop_{i}": 3 for i in range(1, 6)},
+                 "shop_empty_slots": [], "shop_goods": {}}
+        with patch("screens.buy.read_cards", return_value=cards), patch("screens.buy.sold_slot", return_value=True):
+            result = ROUTES["/buy"](session, {"slot": "shop_3"})
+        self.assertEqual(result["result"], "failed")
+        self.assertEqual(result["reason"], "slot_already_empty")
+        self.assertEqual(session.controller.clicks, [])
+
+    def test_unreadable_gold_after_click_confirms_by_sold_transition(self):
+        session = self.session()
+        with patch("screens.buy.gold", side_effect=[20, None]), patch("screens.buy.read_price", return_value=None):
+            result = ROUTES["/buy"](session, {"slot": "shop_3"})
+        self.assertEqual(result["result"], "success", result)
+        self.assertIsNone(result["evidence"]["gold_after"])
+        self.assertTrue(result["evidence"]["shop_slot_empty"])
+        self.assertEqual(len(session.controller.clicks), 1)
+
+    def test_unaffordable_with_unreadable_price_clicks_once(self):
+        session = self.session(after=frame("before"))
+        with patch("screens.buy.read_price", return_value=None), patch("screens.buy.gold", side_effect=[1, 1]), \
+                patch("screens.buy.monotonic", side_effect=[0, 9]), patch("screens.buy.sleep"):
+            result = ROUTES["/buy"](session, {"slot": "shop_3"})
+        self.assertEqual(result["result"], "uncertain")
+        self.assertEqual(len(session.controller.clicks), 1)
+
     def test_expected_character_change_stops_before_click(self):
         session = self.session()
         result = session.buy_character("shop_3", "那刻夏")

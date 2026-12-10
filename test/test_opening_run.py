@@ -117,21 +117,6 @@ class OpeningRunTests(unittest.TestCase):
         nav.read_affixes.assert_not_called()
         self.assertEqual(result["path"][1]["exit"], "same_restart")
 
-    def test_all_candidate_exits_restart_without_advancing(self):
-        session, nav = Mock(stopping=False), navigator(0)
-        session.observe.return_value = {"result": "success", "screen": "备战", "shop": "closed"}
-        data = plan("character_candidate")
-        data["nodes"]["judge"]["branches"][0]["next"] = "restart"
-        def stop_after_withdraw(_session):
-            session.stopping = True
-            return {"result": "success"}
-        with patch("flow.opening_run.Navigator", return_value=nav), \
-                patch("flow.opening_run.advance") as advance, \
-                patch("flow.opening_run.withdraw", side_effect=stop_after_withdraw):
-            result = run(session, data)
-        self.assertEqual(result["message"], "服务正在停止")
-        advance.assert_not_called()
-
     def test_partner_unconfirmed_retries_and_restarts(self):
         session, first, second = Mock(stopping=False), navigator(0), navigator(0)
         session.observe.return_value = {"result": "success", "screen": "备战", "shop": "closed"}
@@ -218,26 +203,20 @@ class OpeningRunTests(unittest.TestCase):
         self.assertEqual(result["result"], "uncertain")
         self.assertNotIn("decision", result)
 
-    def test_candidate_restart_resolves_supply_before_withdraw(self):
-        session, first, second = Mock(stopping=False), navigator(0), navigator(0)
-        board = {"result": "success", "screen": "备战", "shop": "closed", "node": "1-1"}
-        supply = {"result": "success", "screen": "补给", "options": [
-            {"character": "白露", "equipment": "刀"} for _ in range(5)]}
-        session.observe.return_value = board
-        data = plan("character_candidate")
-        data["nodes"]["judge"]["branches"][0].update(target="白露", next="restart")
-        data["nodes"]["judge"]["otherwise"] = "keep"
-        def withdraw(_session):
-            session.stopping = True
-            return {"result": "success"}
-        with patch("flow.opening_run.Navigator", side_effect=[first, second]), \
-                patch("flow.opening_run.advance", return_value=supply), \
-                patch("flow.opening_run.resolve", return_value=board) as resolve, \
-                patch("flow.opening_run.withdraw", side_effect=withdraw) as quit_game:
+    def test_owned_character_resolves_protagonist_before_judging(self):
+        session, nav = Mock(stopping=False), navigator(0)
+        entry = {"result": "success", "screen": "选择主角", "stage": "entry"}
+        board = {"result": "success", "screen": "备战", "shop": "closed", "node": "1-3",
+                 "backstage_count": 6, "slots": {"front_1": {"name": "白露"}}}
+        session.observe.return_value = entry
+        nav.dismiss_adventure_intro.return_value = None
+        data = plan("character_owned")
+        data["nodes"]["judge"]["branches"][0]["target"] = "白露"
+        with patch("flow.opening_run.Navigator", return_value=nav), \
+                patch("flow.opening_run.resolve", return_value=board) as resolve:
             result = run(session, data)
-        self.assertEqual(result["message"], "服务正在停止")
-        resolve.assert_called_once_with(session, supply, stop_at_entry=False)
-        quit_game.assert_called_once_with(session)
+        self.assertEqual((result["decision"], result["node"]), ("keep", "1-3"))
+        resolve.assert_called_once_with(session, entry, stop_at_entry=False)
 
     def test_stopping_during_environment_entry_never_selects(self):
         session, nav = Mock(stopping=False), navigator(0)
@@ -251,14 +230,6 @@ class OpeningRunTests(unittest.TestCase):
             result = run(session, plan("character_owned"))
         self.assertEqual(result["message"], "服务正在停止")
         self.assertEqual(nav.run.call_count, 2)
-
-    def test_advancement_failure_preserves_reason(self):
-        session, nav = Mock(stopping=False), navigator(0)
-        session.observe.return_value = {"result": "success", "screen": "备战", "shop": "closed", "node": "1-1"}
-        with patch("flow.opening_run.Navigator", return_value=nav), \
-                patch("flow.opening_run.advance", return_value={"result": "failed", "message": "出战失败"}):
-            result = run(session, plan("character_candidate"))
-        self.assertEqual((result["result"], result["message"]), ("failed", "出战失败"))
 
     def test_navigation_failure_preserves_reason(self):
         session, nav = Mock(stopping=False), navigator(0)

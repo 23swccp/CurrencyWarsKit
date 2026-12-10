@@ -108,9 +108,14 @@ class TrailShopTests(TestCase):
         self.assertEqual([item["price"] for item in result["offers"]], [30, 40, 30, 50])
         self.assertTrue(all(item["affordable"] is False for item in result["offers"]))
         self.assertEqual(result["offers"][0]["name"], "后台强度Ⅱ")
-        with patch("flow.prepare.sweep") as sweep:
+        with patch("flow.prepare.sweep") as sweep, patch("flow.prepare.TrailShop") as trail:
+            # 12-10 实机：羁绊触发的开拓商店会盖住备战界面，prepare 负责关掉它。
+            trail.return_value.run.return_value = {"result": "uncertain", "message": "关闭开拓商店结果待确认"}
+            trail.return_value.clicked = False
+            trail.return_value.image = None
             prepared = PreparationFlow(session).enter()
-        self.assertEqual(prepared["screen"], "开拓商店")
+        self.assertEqual(prepared["result"], "uncertain")
+        self.assertIn("关闭开拓商店", prepared["message"])
         sweep.assert_not_called()
         self.assertEqual(session.controller.clicks, [])
 

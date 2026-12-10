@@ -31,6 +31,26 @@ class NativeRerollTests(unittest.TestCase):
         session.capture = Mock(return_value={"screenshot": "frame.png"})
         return session
 
+    def test_equipment_targets_are_passed_to_advance(self):
+        session = self.session()
+        with patch("flow.native_reroll.Navigator", return_value=navigator()), \
+                patch("flow.native_reroll.advance", return_value=board("2-3")) as advance:
+            service.native_reroll(session, options(node="2-3", equipment=["absolute_heat"]))
+        self.assertEqual(advance.call_args.kwargs["equipment"], ["absolute_heat"])
+
+    def test_synthesis_switch_is_off_during_reroll_and_restored_after(self):
+        session = self.session()
+        seen = []
+        session.observe.side_effect = lambda: seen.append(session.synthesize_equipment) or board()
+        with patch("flow.native_reroll.Navigator") as navigator:
+            navigator.return_value.observe.return_value = (["开始货币战争"], [])
+            navigator.return_value.run.side_effect = [{"result": "success", "screen": "首领信息"},
+                                                      {"screen": "投资环境"},
+                                                      {"result": "uncertain", "input_sent": True}]
+            service.native_reroll(session, options(node="1-1"))
+        self.assertEqual(seen[:1], [False])
+        self.assertTrue(session.synthesize_equipment)
+
     def test_adventure_intro_is_closed_before_checking_target(self):
         session, nav = self.session(), navigator()
         session.observe.side_effect = [{"result": "uncertain", "screen": "备战"}, board("1-1")]
@@ -110,7 +130,7 @@ class NativeRerollTests(unittest.TestCase):
     def test_satisfied_purchase_preserves_target_hero_entry(self):
         session, nav = self.session(), navigator()
         entry = {"result": "success", "screen": "选择主角", "stage": "entry", "node": "1-3", "health": 80}
-        def advance(_session, start_node, plan):
+        def advance(_session, start_node, plan, equipment=None):
             plan["bought"] = 1
             return entry
         with patch("flow.native_reroll.Navigator", return_value=nav), \
@@ -140,7 +160,7 @@ class NativeRerollTests(unittest.TestCase):
                 patch("flow.native_reroll.advance", side_effect=[board("1-2"), board("2-3", 70)]) as advance:
             result = service.native_reroll(session, options(affix="后台"))
         self.assertEqual((result["result"], result["attempt"], result["node"]), ("success", 1, "2-3"))
-        self.assertEqual(advance.call_args_list, [call(session, start_node="1-1"), call(session, start_node="1-2")])
+        self.assertEqual(advance.call_args_list, [call(session, start_node="1-1", plan=None, equipment=None), call(session, start_node="1-2", plan=None, equipment=None)])
         self.assertEqual(nav.run.call_args_list[-1].kwargs, {"option": 1})
 
     def test_low_health_withdraws_then_restarts(self):
@@ -180,7 +200,7 @@ class NativeRerollTests(unittest.TestCase):
                 patch("flow.native_reroll.advance", side_effect=[entry, board("2-3", 80)]) as advance:
             result = service.native_reroll(session, options())
         self.assertEqual((result["result"], result["node"]), ("success", "2-3"))
-        self.assertEqual(advance.call_args_list, [call(session, start_node="1-1"), call(session, start_node="1-1")])
+        self.assertEqual(advance.call_args_list, [call(session, start_node="1-1", plan=None, equipment=None), call(session, start_node="1-1", plan=None, equipment=None)])
 
     def test_low_health_at_tea_entry_withdraws_before_retry(self):
         session = self.session()

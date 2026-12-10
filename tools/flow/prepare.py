@@ -8,6 +8,7 @@ from game.input import ERRORS, InputUncertain, uncertain
 from game.slots import BLANK, SHOP_TOGGLE
 from screens.protagonist import ProtagonistOperation
 from screens.tea_break import SCREEN as TEA_BREAK, TeaBreak
+from screens.trail_shop import SCREEN as TRAIL_SHOP, TrailShop
 from screens.dreamweave import run as dance
 from screens.aha_equipment import inspect as inspect_aha
 from screens.synthesis import run as synthesize
@@ -105,6 +106,18 @@ class PreparationFlow:
         self.collected = False
         return self.confirm(self.image), {"tea_break": result["tea_break"]}
 
+    def close_trail_shop(self, result):
+        """关掉羁绊触发的开拓商店面板。它盖住备战界面，不关就没法继续。"""
+        if result["result"] != "success" or result["screen"] != TRAIL_SHOP:
+            return result
+        operation = TrailShop(self.session)
+        closed = operation.run("close")
+        self.image = operation.image
+        self.clicked = self.clicked or operation.clicked
+        if closed["result"] != "success":
+            return {**result, **closed, "result": "uncertain"}
+        return closed
+
     def advance_dreamweave(self, result):
         if result["screen"] != "梦境交织" or result["result"] != "success":
             return result
@@ -127,6 +140,7 @@ class PreparationFlow:
                 self.wait(delay)
                 image = None
             result, tea_break = self.advance_tea_break(self.confirm(image))
+            result = self.close_trail_shop(result)
             result = self.advance_dreamweave(result)
             shop_clicked = (result["result"] == "success" and result["screen"] == "备战"
                             and result["shop"] == "open")
@@ -142,22 +156,26 @@ class PreparationFlow:
             if result["result"] == "success" and result["screen"] == "备战":
                 result = {**result, **self.reader.observe(self.image), "needs_ai": True}
                 aha = inspect_aha(self.reader, self.image, result["inventory"])
-                self.image, inventory, synthesis, clicked = synthesize(self.session, self.image, result["inventory"])
-                self.clicked = self.clicked or clicked
-                if clicked and synthesis["result"] == "success":
-                    result = {**result, **self.reader.observe(self.image), "needs_ai": True}
-                    aha = inspect_aha(self.reader, self.image, result["inventory"])
-                if synthesis["result"] != "success":
-                    # 防：拖动后可能停在合成预览，不能把拖动前的槽位与数值当成当前画面。
-                    if clicked:
-                        result = {"result": "uncertain", "screen": "未知", "needs_ai": True,
-                                  "message": synthesis["message"]}
-                    else:
-                        result = {**result, "result": "uncertain", "needs_ai": True,
-                                  "message": synthesis["message"], "inventory": inventory}
-                result["synthesis"] = synthesis
-                if not clicked or synthesis["result"] == "success":
+                # 防：刷开局到目标节点就放弃对局，合成只会改变库存并多一条待核对分支。
+                if not self.session.synthesize_equipment:
                     result["aha_equipment"] = aha
+                else:
+                    self.image, inventory, synthesis, clicked = synthesize(self.session, self.image, result["inventory"])
+                    self.clicked = self.clicked or clicked
+                    if clicked and synthesis["result"] == "success":
+                        result = {**result, **self.reader.observe(self.image), "needs_ai": True}
+                        aha = inspect_aha(self.reader, self.image, result["inventory"])
+                    if synthesis["result"] != "success":
+                        # 防：拖动后可能停在合成预览，不能把拖动前的槽位与数值当成当前画面。
+                        if clicked:
+                            result = {"result": "uncertain", "screen": "未知", "needs_ai": True,
+                                      "message": synthesis["message"]}
+                        else:
+                            result = {**result, "result": "uncertain", "needs_ai": True,
+                                      "message": synthesis["message"], "inventory": inventory}
+                    result["synthesis"] = synthesis
+                    if not clicked or synthesis["result"] == "success":
+                        result["aha_equipment"] = aha
             if (stop_at_entry and result["screen"] in {"选择主角", TEA_BREAK}
                     and result.get("stage") == "entry"):
                 result = {**result, **self.reader.observe(self.image), "needs_ai": True}

@@ -1,6 +1,5 @@
 """从首页执行节点式开局方案。"""
 
-from flow.auto_advance import run as advance
 from flow.auto_choice import resolve
 from flow.navigation import Navigator
 from flow.opening_live import judge
@@ -171,39 +170,27 @@ def run(session, plan):
                                 "message": "投资环境候选名称未读全"}
                     result = {**scene, "result": "success", "branch": branch_for_names(node["branches"], names)}
             else:
-                target = "补给" if kind.endswith("candidate") else "备战"
                 if scene["screen"] in {"首领信息", "投资环境"}:
                     scene = board(scene)
-                while scene["result"] == "success" and scene["screen"] != target and not session.stopping:
-                    if scene["screen"] in {"补给", "遭遇", "投资策略", "选择主角", "幕后茶歇"}:
-                        scene = resolve(session, scene, stop_at_entry=False)
-                    else:
-                        break
-                while scene["result"] == "success" and scene["screen"] == "备战" and target == "补给" and not session.stopping:
-                    previous_node = scene["node"]
-                    scene = advance(session, start_node=scene["node"])
-                    # 防：推进返回同一备战节点时无法证明已前进，不能反复出战。
-                    if scene["result"] == "success" and scene["screen"] == "备战" and scene["node"] == previous_node:
-                        return {**scene, "result": "uncertain", "attempt": attempt, "path": path,
-                                "message": "推进后节点未变化"}
-                    if scene["result"] == "success" and scene["screen"] in {"遭遇", "投资策略", "选择主角", "幕后茶歇"}:
-                        scene = resolve(session, scene, stop_at_entry=False)
-                # 防：推进期间停止服务，不再运行节点判断。
+                if (not session.stopping and scene["result"] == "success"
+                        and scene["screen"] in {"补给", "遭遇", "投资策略", "选择主角", "幕后茶歇"}):
+                    scene = resolve(session, scene, stop_at_entry=False)
+                # 防：进入备战期间停止服务，不再运行节点判断。
                 if session.stopping:
                     return {"result": "failed", "message": "服务正在停止", "attempt": attempt, "path": path}
                 if scene["result"] != "success":
                     return {**scene, "attempt": attempt, "path": path}
-                if scene["screen"] != target:
+                if scene["screen"] != "备战":
                     return {**scene, "result": "uncertain", "attempt": attempt, "path": path,
-                            "message": f"未确认{target}页面"}
+                            "message": "未确认备战页面"}
                 result = judge(scene, kind, node["branches"])
                 for _ in range(2):
-                    # 防：候选或槽位漏读时，用新截图重读当前页面。
+                    # 防：槽位或库存漏读时，用新截图重读当前页面。
                     if result["result"] != "uncertain" or session.stopping:
                         break
                     sleep(0.3)
                     observed = session.observe()
-                    if observed["result"] != "success" or observed["screen"] != target:
+                    if observed["result"] != "success" or observed["screen"] != "备战":
                         return {**observed, "result": "uncertain" if observed["result"] == "success" else observed["result"],
                                 "attempt": attempt, "path": path}
                     scene = observed
@@ -219,7 +206,7 @@ def run(session, plan):
                                       reason=result["message"], screenshot=result.get("screenshot"), path=path)
                     forced_restart = True
                     continue
-                if (kind in {"character_candidate", "equipment_candidate", "character_owned", "equipment_owned"}
+                if (kind in {"character_owned", "equipment_owned"}
                         and result["result"] == "uncertain" and scene["result"] == "success"
                         and result.get("screen") == scene["screen"]):
                     path[-1]["exit"] = "uncertain_restart"

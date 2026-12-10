@@ -187,9 +187,18 @@ class NavigationTests(unittest.TestCase):
         nav.click.assert_called_once_with(260, 260)
 
     def test_unrecognized_button_does_not_select_mode(self):
-        nav = self.navigator([([], ["标准博弈"])])
-        self.assertEqual(nav.run()["result"], "uncertain")
+        nav = self.navigator([([], ["标准博弈"])] * 4)
+        with patch("flow.navigation.sleep"):
+            self.assertEqual(nav.run()["result"], "uncertain")
         nav.click.assert_not_called()
+
+    def test_mode_button_rendered_one_frame_later_is_not_a_failure(self):
+        """12-10 实机帧 2.png：左侧已显示标准博弈，右下按钮晚一帧才渲染。"""
+        nav = self.navigator([(["开始货币战争"], []), ([], ["标准博弈"]), (["进入标准博弈"], ["标准博弈"])])
+        nav.enter_rank = Mock(return_value={"screen": "标准博弈入口"})
+        with patch("flow.navigation.monotonic", return_value=0), patch("flow.navigation.sleep"):
+            self.assertEqual(nav.run()["screen"], "标准博弈入口")
+        nav.click.assert_called_once_with(1590, 973)
 
     def test_rank_reset_then_start(self):
         nav = self.navigator([(["开始对局"], []), (["开始对局"], [])])
@@ -568,14 +577,34 @@ class NavigationTests(unittest.TestCase):
         nav.click.assert_not_called()
 
     def test_environment_refresh_then_unreadable_titles_are_not_selection(self):
+        import service
         nav = self.navigator([])
+        nav.session = service.Session(1, "framepool")
+        nav.session.save_image = Mock(return_value={"screenshot": "last.png"})
         nav.texts.side_effect = [["投资环境"], ["蓝海"], ["其他"], ["第三项"], ["剩余次数：1"],
-                                 ["投资环境"], []]
+                                 ["投资环境"], [], ["投资环境"], [], ["投资环境"], []]
         nav.refresh_environment = Mock(return_value=("new-frame", None))
-        result = nav.run(targets=["目标"])
+        with patch("flow.navigation.sleep"), self.assertLogs("cw", level="WARNING") as logs:
+            result = nav.session.run("environment-priority", lambda: nav.run(targets=["目标"]))
         self.assertEqual(result["result"], "uncertain")
         self.assertFalse(result["input_sent"])
         self.assertTrue(result["refresh_sent"])
+        self.assertIn("environment-priority", logs.output[0])
+        self.assertIn("候选名称未读全", logs.output[0])
+        nav.refresh_environment.assert_called_once_with(1)
+
+    def test_environment_refresh_rechecks_animation_before_selecting(self):
+        nav = self.navigator([])
+        nav.texts.side_effect = [["投资环境"], ["蓝海"], ["其他"], ["第三项"], ["剩余次数：1"],
+                                 ["投资环境"], [], ["投资环境"], ["目标"], ["其他"], ["第三项"]]
+        nav.refresh_environment = Mock(return_value=("animation", None))
+        nav.choose_environment = Mock(return_value={"result": "uncertain", "input_sent": True})
+        with patch("flow.navigation.sleep") as wait:
+            result = nav.run(targets=["目标"])
+        wait.assert_called_once_with(0.7)
+        nav.refresh_environment.assert_called_once_with(1)
+        nav.choose_environment.assert_called_once_with(1, expected="目标")
+        self.assertEqual(result["target"], "目标")
 
     def test_environment_refresh_count_on_saved_frame(self):
         reader = Preparation()
@@ -591,11 +620,14 @@ class NavigationTests(unittest.TestCase):
         nav = self.navigator([])
         nav.tasker = Mock()
         nav.refresh_environment_count = Mock(side_effect=[1, 0])
+        nav.capture_image = Mock(side_effect=["before", "animation", "new-cards"])
         job = Mock(succeeded=True)
-        with patch("flow.navigation.run_pipeline", return_value=job) as pipeline, patch("flow.navigation.sleep"):
+        with patch("flow.navigation.run_pipeline", return_value=job) as pipeline, patch("flow.navigation.sleep") as sleep:
             image, error = nav.refresh_environment(1)
         self.assertIsNone(error)
-        self.assertEqual(image, "after-esc-image")
+        self.assertEqual(image, "new-cards")
+        self.assertEqual(sleep.call_args_list, [call(0.3), call(1)])
+        self.assertEqual(nav.capture_image.call_count, 3)
         self.assertEqual(pipeline.call_args.args[1], "RefreshEnvironment")
         self.assertTrue(nav.clicked)
 

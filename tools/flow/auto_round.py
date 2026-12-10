@@ -6,10 +6,10 @@ from flow.auto_choice import resolve
 from flow.auto_armament import run as armament
 
 
-def run(session, start_node=None, plan=None):
+def run(session, start_node=None, plan=None, equipment=None):
     steps = []
     for name, action in (("prepare", lambda: session.enter_preparation(stop_at_entry=start_node is not None)),
-                         ("armament", lambda: armament(session, start_node=start_node)),
+                         ("armament", lambda: armament(session, start_node=start_node, equipment=equipment)),
                          ("lineup", lambda: fill(session)),
                          ("shop", lambda: shop(session, plan) if plan is not None else shop(session)),
                          ("lineup-after-shop", lambda: fill(session))):

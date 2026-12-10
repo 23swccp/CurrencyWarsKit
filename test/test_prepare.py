@@ -112,6 +112,44 @@ class PreparationFlowTests(unittest.TestCase):
                 self.session.controller.post_click.assert_not_called()
                 self.sweep.assert_not_called()
 
+    def test_trail_shop_panel_is_closed_and_returns_preparation(self):
+        flow = PreparationFlow(self.session)
+        with patch("flow.prepare.TrailShop") as trail:
+            trail.return_value.run.return_value = {"result": "success", "screen": "备战", "shop": "closed"}
+            trail.return_value.clicked = True
+            trail.return_value.image = "frame-closed"
+            result = flow.close_trail_shop({"result": "success", "screen": "开拓商店"})
+        self.assertEqual(result["screen"], "备战")
+        trail.return_value.run.assert_called_once_with("close")
+        self.assertTrue(flow.clicked)
+        self.assertEqual(flow.image, "frame-closed")
+
+    def test_other_screens_are_not_closed(self):
+        flow = PreparationFlow(self.session)
+        with patch("flow.prepare.TrailShop") as trail:
+            result = flow.close_trail_shop({"result": "success", "screen": "备战"})
+        trail.assert_not_called()
+        self.assertEqual(result["screen"], "备战")
+
+    def test_reroll_switch_skips_synthesis(self):
+        """刷开局到目标节点就放弃对局，合成装备没有意义，进入备战时不再合成。"""
+        self.layout.side_effect = [preparation(), preparation()]
+        self.session.synthesize_equipment = False
+        with patch("flow.prepare.synthesize") as synthesize:
+            result = self.flow.enter()
+        self.assertEqual(result["result"], "success")
+        synthesize.assert_not_called()
+        self.assertIn("aha_equipment", result)
+        self.assertNotIn("synthesis", result)
+
+    def test_default_entry_still_synthesizes(self):
+        self.layout.side_effect = [preparation(), preparation()]
+        with patch("flow.prepare.synthesize", return_value=("frame-2", {}, {"result": "success"}, False)) as synthesize:
+            result = self.flow.enter()
+        self.assertEqual(result["result"], "success")
+        synthesize.assert_called_once()
+        self.assertEqual(result["synthesis"]["result"], "success")
+
     def test_uncertain_synthesis_after_input_does_not_publish_old_board_data(self):
         with patch("flow.prepare.synthesize", return_value=("preview", {},
                    {"result": "uncertain", "message": "预览待核对", "completed": []}, True)):

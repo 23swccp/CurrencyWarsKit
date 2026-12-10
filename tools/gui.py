@@ -7,9 +7,9 @@ import tempfile
 
 from PySide6.QtCore import QPointF, Qt, QProcess, QRectF
 from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPen, QPixmap, QPolygonF
-from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFormLayout,
-                               QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
-                               QLineEdit, QMainWindow, QMessageBox, QPushButton,
+from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
+                               QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+                               QMainWindow, QMessageBox, QPushButton,
                                QScrollArea, QSpinBox, QVBoxLayout, QWidget)
 
 from affix_menu import affix_menu
@@ -74,6 +74,100 @@ class AffixCard(QPushButton):
             painter.setFont(QFont("Microsoft YaHei", 9))
             painter.drawText(QRectF(0, 157, self.width(), 23), Qt.AlignmentFlag.AlignCenter,
                              "排除" if self.excluded else "需要")
+
+
+class EquipmentCard(QPushButton):
+    """武装箱装备卡片：图标加名称，点击切换是否优先选择。"""
+
+    def __init__(self, key, name, image, selected=False):
+        super().__init__()
+        self.key = key
+        self.name = name
+        self.image = QPixmap(str(image)) if image is not None else None
+        self.setCheckable(True)
+        self.setChecked(selected)
+        self.setFixedSize(104, 138)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(f"{name}（{key}）")
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        selected = self.isChecked()
+        accent = QColor("#70cfaa")
+        border = accent if selected else QColor("#a5b0c1" if self.hasFocus() else "#566172")
+        painter.setPen(QPen(border, 2 if selected or self.hasFocus() else 1))
+        painter.setBrush(QColor("#3b4352" if self.underMouse() else "#303643"))
+        painter.drawRoundedRect(QRectF(1, 1, self.width() - 2, self.height() - 2), 8, 8)
+        if self.image is not None:
+            size = self.image.size().scaled(76, 76, Qt.AspectRatioMode.KeepAspectRatio)
+            painter.drawPixmap(QRectF((self.width() - size.width()) / 2, 12, size.width(), size.height()),
+                               self.image, QRectF(self.image.rect()))
+        painter.setPen(QColor("#f0f2f7"))
+        painter.setFont(QFont("Microsoft YaHei", 9, QFont.Weight.DemiBold))
+        painter.drawText(QRectF(5, 92, self.width() - 10, 34),
+                         int(Qt.AlignmentFlag.AlignCenter) | int(Qt.TextFlag.TextWrapAnywhere), self.name)
+        if selected:
+            painter.setPen(accent)
+            painter.setFont(QFont("Microsoft YaHei", 8))
+            painter.drawText(QRectF(0, 118, self.width(), 16), Qt.AlignmentFlag.AlignCenter, "优先")
+
+
+def equipment_label(key, names):
+    """图鉴没有中文名时用素材 ID；特权版回落到基础装备名加「特权」。"""
+    if key in names:
+        return names[key]
+    if key.endswith("_privilege") and key[:-len("_privilege")] in names:
+        return names[key[:-len("_privilege")]] + "·特权"
+    return key
+
+
+class EquipmentDialog(QDialog):
+    """已获得装备多选：图鉴装备排成卡片，可按中文名或素材 ID 搜索。"""
+
+    def __init__(self, parent, selected=()):
+        super().__init__(parent)
+        from game.equipment import ASSETS, equipment_names
+        names = equipment_names()
+        self.setWindowTitle("已获得装备")
+        self.resize(940, 720)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("点选想要的装备卡片；武装箱里有就直接选，没有就按默认优先级取一件。"))
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("搜索名称或素材 ID")
+        layout.addWidget(self.search)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        content = QWidget()
+        grid = QGridLayout(content)
+        grid.setContentsMargins(0, 4, 0, 4)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(10)
+        grid.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        scroll.setWidget(content)
+        layout.addWidget(scroll, 1)
+        self.cards = []
+        for index, (key, name) in enumerate(sorted(
+                ((key, equipment_label(key, names)) for key in names),
+                key=lambda item: (item[1] == item[0], item[1].casefold()))):
+            card = EquipmentCard(key, name, ASSETS / f"{key}.png", key in selected)
+            grid.addWidget(card, index // 8, index % 8)
+            self.cards.append(card)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.search.textChanged.connect(self.filter_cards)
+
+    def filter_cards(self, value):
+        query = value.strip().casefold()
+        for card in self.cards:
+            card.setHidden(query not in card.name.casefold() and query not in card.key.casefold())
+
+    def picked(self):
+        return [card.key for card in self.cards if card.isChecked()]
 
 
 class SettingsDialog(QDialog):
@@ -244,6 +338,13 @@ class Window(QMainWindow):
         self.refresh_limit = QSpinBox()
         self.refresh_limit.setRange(0, 999)
         targets.addWidget(self.refresh_limit)
+        targets.addWidget(QLabel("已获得装备"))
+        self.equipment = QPushButton("未指定")
+        self.equipment.setToolTip("武装箱里出现这些装备时优先选择")
+        self.equipment.setMaximumWidth(240)
+        self.equipment.clicked.connect(self.pick_equipment)
+        targets.addWidget(self.equipment)
+        self.equipment_ids = []
         targets.addStretch()
         quick_layout.addLayout(targets)
         bottom = QFrame()
@@ -395,6 +496,19 @@ class Window(QMainWindow):
                 self.grid.addWidget(item, index // 7, index % 7)
             self.save_cards()
 
+    def pick_equipment(self):
+        from game.equipment import equipment_names
+        dialog = EquipmentDialog(self, self.equipment_ids)
+        if not dialog.exec():
+            return
+        self.equipment_ids = dialog.picked()
+        names = equipment_names()
+        chosen = [names.get(key, key) for key in self.equipment_ids]
+        # 防：多选后文字过长会挤压同一行的其他控件。
+        self.equipment.setText("、".join(chosen[:2]) + (f" 等 {len(chosen)} 件" if len(chosen) > 2 else "")
+                               if chosen else "未指定")
+        self.equipment.setToolTip("、".join(chosen) or "武装箱里出现这些装备时优先选择")
+
     def start_reroll(self):
         args = ["native-reroll", "--until-node", self.node.currentText(),
                 "--min-hp", str(self.minimum.value()), "--attempts", str(self.attempts.value())]
@@ -406,6 +520,8 @@ class Window(QMainWindow):
             args.append("--affix=" + " ".join(expressions))
         if self.environment:
             args.append("--environment=" + self.environment)
+        if self.equipment_ids:
+            args.append("--equipment=" + ",".join(self.equipment_ids))
         self.start_button.setEnabled(False)
         self.settings.setEnabled(False)
         self.opening_start.setEnabled(False)

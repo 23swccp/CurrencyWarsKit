@@ -80,6 +80,48 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(args[args.index("--quantity") + 1], "2")
         self.assertEqual(args[args.index("--refresh-limit") + 1], "3")
 
+    def test_quick_reroll_passes_selected_equipment(self):
+        self.window.equipment_ids = ["absolute_heat", "folding_knife"]
+        self.window.start_reroll()
+        args = self.cli.call_args.args[1]
+        self.assertIn("--equipment=absolute_heat,folding_knife", args)
+
+    def test_quick_reroll_without_equipment_omits_argument(self):
+        self.window.start_reroll()
+        args = self.cli.call_args.args[1]
+        self.assertFalse(any(value.startswith("--equipment") for value in args))
+
+    def test_equipment_cards_list_catalog_and_filter_by_name_or_id(self):
+        from gui import EquipmentDialog
+        dialog = EquipmentDialog(self.window, ["absolute_heat"])
+        self.addCleanup(dialog.deleteLater)
+        names = [card.name for card in dialog.cards]
+        self.assertIn("\u7edd\u5bf9\u70ed\u91cf", names)
+        self.assertIn("absolute_heat", dialog.picked())
+        dialog.search.setText("absolute")
+        hidden = [card.name for card in dialog.cards if card.isHidden()]
+        self.assertIn("\u6298\u53e0\u5c0f\u5200", hidden)
+        self.assertNotIn("\u7edd\u5bf9\u70ed\u91cf", hidden)
+        self.assertEqual(len(dialog.cards), len({card.key for card in dialog.cards}))
+
+    def test_equipment_card_toggles_selection(self):
+        from gui import EquipmentDialog
+        dialog = EquipmentDialog(self.window, [])
+        self.addCleanup(dialog.deleteLater)
+        card = next(card for card in dialog.cards if card.key == "folding_knife")
+        card.click()
+        self.assertTrue(card.isChecked())
+        self.assertIn("folding_knife", dialog.picked())
+        card.click()
+        self.assertNotIn("folding_knife", dialog.picked())
+
+    def test_selected_equipment_is_shown_on_the_button(self):
+        self.window.equipment_ids = ["absolute_heat"]
+        with patch("gui.EquipmentDialog") as dialog:
+            dialog.return_value.exec.return_value = True
+            dialog.return_value.picked.return_value = ["absolute_heat", "folding_knife"]
+            self.window.pick_equipment()
+        self.assertEqual(self.window.equipment.text(), "\u7edd\u5bf9\u70ed\u91cf\u3001\u6298\u53e0\u5c0f\u5200")
     def test_invalid_response_logs_operation_and_error(self):
         from unittest.mock import Mock
         process = Mock()
@@ -309,11 +351,66 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(len(editor.cards), len(editor.nodes))
         editor.close()
 
+    def test_node_description_follows_selection_inside_right_details(self):
+        from PySide6.QtCore import QPoint
+        from PySide6.QtWidgets import QGraphicsSimpleTextItem
+        from test_opening_rules import plan
+
+        self.window.show_opening_editor()
+        editor = self.window.opening_editor
+        editor.load_plan(plan(), None)
+        card = editor.cards["boss"]
+        card.setSelected(True)
+        description = editor.node_description
+        self.assertEqual(description.text(), "检查首领信息页显示的开局词条")
+        self.assertIs(description.parentWidget(), editor.condition_pages.parentWidget())
+        details_x = editor.node_details.mapTo(editor, QPoint()).x()
+        canvas_right = editor.canvas.mapTo(editor, QPoint(editor.canvas.width(), 0)).x()
+        self.assertGreater(details_x, canvas_right)
+        self.assertTrue(description.isVisible())
+        self.assertTrue(editor.conditions.isVisible())
+        self.assertNotIn(description.text(), [item.text() for item in card.childItems()
+                                               if isinstance(item, QGraphicsSimpleTextItem)])
+
+        editor.scene.clearSelection()
+        editor.cards["keep"].setSelected(True)
+        self.assertEqual(description.text(), "保留本局，停止刷取")
+        self.assertTrue(description.isVisible())
+        self.assertFalse(editor.condition_pages.isVisible())
+        editor.scene.clearSelection()
+        editor.edges["start", "next"][1].setSelected(True)
+        self.assertFalse(description.isVisible())
+
+    def test_old_supply_plan_round_trips_and_cannot_start(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from test_opening_rules import plan
+
+        editor = self.window.opening_editor
+        stored = plan()
+        stored["nodes"]["boss"]["kind"] = "character_candidate"
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "旧方案.json"
+            path.write_text(json.dumps(stored, ensure_ascii=False), encoding="utf-8")
+            with patch("opening_editor.QFileDialog.getOpenFileName", return_value=(str(path), "")):
+                editor.open()
+            self.assertEqual(editor.nodes["boss"]["kind"], "character_candidate")
+            self.assertFalse(editor.preview_button.isEnabled())
+            self.assertTrue(editor.save())
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), editor.plan)
+            self.assertEqual(editor.nodes["boss"]["branches"], stored["nodes"]["boss"]["branches"])
+            self.cli.reset_mock()
+            with patch("gui.QMessageBox.warning") as warning, self.assertLogs("cw.gui", level="ERROR") as logs:
+                self.window.start_opening()
+            self.assertIn("刷开局截至 1-3 备战，请移除节点 boss", warning.call_args.args[2])
+            self.assertIn("方案无法启动", logs.output[0])
+            self.cli.assert_not_called()
+
     def test_character_node_passes_kind_and_conditions(self):
         editor = self.window.opening_editor
         editor.load_plan({"version": 1, "name": "角色", "nodes": {
             "start": {"kind": "start", "next": "node"},
-            "node": {"kind": "character_candidate", "branches": [
+            "node": {"kind": "character_owned", "branches": [
                 {"mode": "present", "target": "角色", "next": "keep"}], "otherwise": "keep"},
             "keep": {"kind": "keep"}}}, None)
         editor.cards["node"].setSelected(True)
@@ -321,8 +418,78 @@ class GuiTests(unittest.TestCase):
             editor.run_judge()
         action, args = run.call_args.args
         self.assertEqual(action, "opening-judge")
-        self.assertEqual(args[2], "character_candidate")
+        self.assertEqual(args[2], "character_owned")
         self.assertEqual(json.loads(args[3][len("--branch="):])["target"], "角色")
+
+    def test_owned_condition_lists_search_and_save_recognition_values(self):
+        from PySide6.QtCore import QTimer, Qt
+        from PySide6.QtWidgets import QDialogButtonBox, QLineEdit, QListWidget
+        from test_opening_rules import plan
+
+        self.window.show_opening_editor()
+        editor = self.window.opening_editor
+        for kind, query, label, target in (
+            ("character_owned", "银狼", "银狼LV.999", "银狼LV.999"),
+            ("equipment_owned", "生命之花", "生命之花", "flower_of_life"),
+            ("equipment_owned", "flower_of_life", "生命之花", "flower_of_life"),
+        ):
+            with self.subTest(kind=kind):
+                data = plan()
+                data["nodes"]["boss"].update(kind=kind, branches=[])
+                editor.load_plan(data, None)
+                editor.cards["boss"].setSelected(True)
+                shown = []
+
+                def choose():
+                    dialog = self.app.activeModalWidget()
+                    try:
+                        search = dialog.findChild(QLineEdit, "ownedSearch")
+                        search.setText(query)
+                        entries = dialog.findChild(QListWidget, "ownedChoices")
+                        matches = [entries.item(i) for i in range(entries.count()) if not entries.item(i).isHidden()]
+                        shown.extend((item.text(), item.data(Qt.ItemDataRole.UserRole), item.icon().isNull())
+                                     for item in matches)
+                        chosen = next(item for item in matches if item.text() == label)
+                        entries.setCurrentItem(chosen)
+                        ok = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok)
+                        search.setText("no_matching_item")
+                        shown.append(ok.isEnabled())
+                        search.setText(query)
+                        entries.setCurrentItem(chosen)
+                        ok.click()
+                    finally:
+                        if dialog.isVisible():
+                            dialog.reject()
+
+                QTimer.singleShot(0, choose)
+                editor.add_branch()
+                self.assertIn((label, target, True), shown)
+                self.assertIs(shown.pop(), False)
+                self.assertTrue(all(query in name or query in key for name, key, _ in shown))
+                self.assertEqual(editor.nodes["boss"]["branches"][0]["target"], target)
+                self.assertIn(label, editor.conditions.item(0).text())
+
+    def test_existing_owned_target_outside_catalog_survives_edit(self):
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QDialogButtonBox
+        from test_opening_rules import plan
+
+        editor = self.window.opening_editor
+        data = plan()
+        condition = {"mode": "absent", "target": "legacy_equipment_id", "next": "keep"}
+        data["nodes"]["boss"].update(kind="equipment_owned", branches=[condition])
+        editor.load_plan(data, None)
+        editor.cards["boss"].setSelected(True)
+
+        def accept():
+            dialog = self.app.activeModalWidget()
+            dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok).click()
+            if dialog.isVisible():
+                dialog.reject()
+
+        QTimer.singleShot(0, accept)
+        editor.edit_condition(0)
+        self.assertEqual(editor.nodes["boss"]["branches"], [condition])
 
     def test_partner_node_passes_ordered_conditions(self):
         editor = self.window.opening_editor
@@ -338,19 +505,25 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(action, "opening-partner")
         self.assertEqual(json.loads(args[1][len("--branch="):]), {"mode": "present", "target": "珠珠鱼"})
 
-    def test_affix_node_passes_ordered_conditions(self):
+    def test_condition_toolbar_uses_symbols_without_affix_test_button(self):
+        from PySide6.QtWidgets import QPushButton
+        from test_opening_rules import plan
+
+        self.window.show_opening_editor()
         editor = self.window.opening_editor
-        editor.load_plan({"version": 1, "name": "词条", "nodes": {
-            "start": {"kind": "start", "next": "affix"},
-            "affix": {"kind": "affix", "branches": [
-                {"mode": "present", "target": "后台熄火", "next": "keep"}], "otherwise": "keep"},
-            "keep": {"kind": "keep"}}}, None)
-        editor.cards["affix"].setSelected(True)
-        with patch.object(self.window, "run_cli") as run:
-            editor.run_affix()
-        action, args = run.call_args.args
-        self.assertEqual(action, "opening-affix")
-        self.assertEqual(json.loads(args[1][len("--branch="):]), {"mode": "present", "target": "后台熄火"})
+        editor.load_plan(plan(), None)
+        editor.cards["boss"].setSelected(True)
+        self.assertFalse(any("判断当前首领词条" in item.text() for item in editor.findChildren(QPushButton)))
+        buttons = {item.text(): item for item in editor.branch_controls.findChildren(QPushButton) if item.isVisible()}
+        for symbol, label in (("＋", "添加条件"), ("−", "删除条件")):
+            self.assertEqual(buttons[symbol].toolTip(), label)
+            self.assertEqual(buttons[symbol].accessibleName(), label)
+        with patch.object(editor, "edit_condition") as edit:
+            buttons["＋"].click()
+            edit.assert_called_once_with()
+        editor.conditions.setCurrentRow(0)
+        buttons["−"].click()
+        self.assertEqual([item["target"] for item in editor.nodes["boss"]["branches"]], ["能量逃逸"])
 
     def test_environment_node_runs_targets_in_order(self):
         editor = self.window.opening_editor
@@ -612,6 +785,26 @@ class GuiTests(unittest.TestCase):
         self.assertIsNone(editor.nodes['affix']['otherwise'])
         self.assertNotIn(target, editor.nodes)
 
+    def test_empty_conditions_offer_add_and_restore_list(self):
+        from test_opening_rules import plan
+        self.window.show_opening_editor()
+        editor = self.window.opening_editor
+        editor.load_plan(plan(), None)
+        editor.cards["boss"].setSelected(True)
+        self.assertIs(editor.condition_pages.currentWidget(), editor.conditions)
+        editor.conditions.setCurrentRow(0)
+        editor.remove_branch()
+        editor.conditions.setCurrentRow(0)
+        editor.remove_branch()
+        self.assertTrue(editor.add_empty_condition.isVisible())
+        with patch.object(editor, "edit_condition") as edit:
+            editor.add_empty_condition.click()
+            edit.assert_called_once_with()
+        editor.nodes["boss"]["branches"].append({"mode": "present", "target": "后台熄火", "next": "keep"})
+        editor.changed("boss")
+        self.assertIs(editor.condition_pages.currentWidget(), editor.conditions)
+        self.assertEqual(editor.conditions.count(), 1)
+
     def test_opening_editor_drag_connects_to_existing_target(self):
         from PySide6.QtCore import QPoint, Qt
         from PySide6.QtTest import QTest
@@ -626,9 +819,13 @@ class GuiTests(unittest.TestCase):
         target = canvas.mapFromScene(editor.cards["restart"].scenePos()) + QPoint(50, 15)
         QTest.mousePress(canvas.viewport(), Qt.MouseButton.LeftButton, pos=source)
         QTest.mouseMove(canvas.viewport(), target)
+        self.assertTrue(editor.cards["restart"].drop_highlight)
         QTest.mouseRelease(canvas.viewport(), Qt.MouseButton.LeftButton, pos=target)
         self.assertEqual(editor.nodes["boss"]["branches"][0]["next"], "restart")
+        self.assertFalse(editor.cards["restart"].drop_highlight)
         self.assertFalse(editor.preview_button.isEnabled())  # 原保留节点已不可达
+        editor.undo()
+        self.assertEqual(editor.nodes["boss"]["branches"][0]["next"], "keep")
 
     def test_selecting_wire_and_delete_disconnects_without_deleting_nodes(self):
         from PySide6.QtCore import Qt
@@ -665,7 +862,7 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(editor.nodes["boss"]["branches"][0]["target"], "后台熄火")
         self.assertIn("keep", editor.nodes)
 
-    def test_history_limits_to_three_steps_and_new_edit_clears_redo(self):
+    def test_history_keeps_more_edits_and_new_edit_clears_redo(self):
         from test_opening_rules import plan
         self.window.show_opening_editor()
         editor = self.window.opening_editor
@@ -673,16 +870,42 @@ class GuiTests(unittest.TestCase):
         self.assertFalse(editor.undo_button.isEnabled())
         for target in (None, "boss", None, "boss"):
             editor.connect_port("start", "next", target)
-        self.assertEqual(len(editor.undo_states), 3)
-        for expected in (None, "boss", None):
+        self.assertEqual(len(editor.undo_states), 4)
+        for expected in (None, "boss", None, "boss"):
             editor.undo_button.click()
             self.assertEqual(editor.nodes["start"]["next"], expected)
         self.assertFalse(editor.undo_button.isEnabled())
         editor.redo_button.click()
-        self.assertEqual(editor.nodes["start"]["next"], "boss")
+        self.assertIsNone(editor.nodes["start"]["next"])
         editor.connect_port("boss", "otherwise", "keep")
         self.assertFalse(editor.redo_button.isEnabled())
         self.assertEqual(editor.redo_states, [])
+
+    def test_insert_judgment_on_wire_and_undo(self):
+        from PySide6.QtCore import QTimer, Qt
+        from PySide6.QtTest import QTest
+        from test_opening_rules import plan
+        self.window.show_opening_editor()
+        editor = self.window.opening_editor
+        editor.load_plan(plan(), None)
+        editor.edges["start", "next"][1].setSelected(True)
+
+        def choose():
+            menu = self.app.activePopupWidget()
+            menu.setActiveAction(next(action for action in menu.actions() if action.text().startswith("投资环境（")))
+            QTest.keyClick(menu, Qt.Key.Key_Return)
+
+        QTimer.singleShot(0, choose)
+        editor.insert_button.click()
+        inserted = editor.nodes["start"]["next"]
+        self.assertEqual(editor.nodes[inserted]["kind"], "environment")
+        self.assertEqual(editor.nodes[inserted]["otherwise"], "boss")
+        self.assertEqual(editor.nodes[inserted]["branches"], [])
+        editor.undo()
+        self.assertEqual(editor.nodes["start"]["next"], "boss")
+        self.assertNotIn(inserted, editor.nodes)
+        editor.redo()
+        self.assertEqual(editor.nodes[inserted]["otherwise"], "boss")
 
     def test_history_restores_saved_state_and_resets_on_load(self):
         from pathlib import Path

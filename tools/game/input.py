@@ -8,6 +8,9 @@ KEYS.update({chr(code): code for code in range(0x30, 0x3A)})
 # 输入已发出后可能出现的错误；各动作统一按待核对处理。
 ERRORS = (OSError, RuntimeError, ValueError, ModuleNotFoundError)
 
+# 槽位拖动时长。够长到被游戏判定为拖动而不是点击，又不至于让上阵变慢。
+MOVE_DURATION = 300
+
 
 class InputUncertain(RuntimeError):
     pass
@@ -57,7 +60,7 @@ def move(controller, image_size, capture, source, target, positions):
     # 防：槽位坐标只按 1920×1080 截图确定。
     if image_size != (1920, 1080):
         raise ValueError("槽位拖动仅支持 1920×1080 截图")
-    result = drag(controller, image_size, capture, *positions[source], *positions[target], 700)
+    result = drag(controller, image_size, capture, *positions[source], *positions[target], MOVE_DURATION)
     return {**result, "result": "uncertain", "action": "move", "from": source, "to": target,
             "message": "已发送槽位拖动；请检查后续画面确认移动或交换结果"}
 

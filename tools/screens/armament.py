@@ -21,6 +21,8 @@ TITLES = {"简易武装箱": "armament.png", "进阶武装箱": "armament_advanc
           "阿哈·简易武装箱": "armament_aha.png"}
 TITLE = (940, 35, 175, 50)
 OPEN = "armament_open.png"
+# 点面板外的左下角可关闭选择面板并保留箱子（维护者实机确认）。
+CLOSE = (100, 1000)
 TITLE_SCORE = 0.84
 OPEN_SCORE = 0.80
 RECEIPT_SCORE = 0.78
@@ -109,12 +111,34 @@ class Armament:
         hits = detail.nodes[0].recognition.filtered_results
         return sum(any(abs(hit.box[0] - left) <= 4 for left in ICON_LEFTS) for hit in hits)
 
+    def close(self, session, reader, image):
+        """关掉选择面板并保留箱子。"""
+        if not panel(reader, image):
+            return {**session.save_image(image), "result": "success", "screen": "备战",
+                    "action": "armament-close", "message": "武装箱面板未打开"}
+        # 防：关闭点击未送达时面板仍在，不能按已关闭继续。
+        if not session.controller.post_click(*CLOSE).wait().succeeded:
+            raise InputUncertain("关闭武装箱面板点击结果待核对")
+        deadline = monotonic() + 5
+        while True:
+            image = session.preparation_frame()
+            if not panel(reader, image):
+                return {**session.save_image(image), "result": "success", "screen": "备战",
+                        "action": "armament-close", "message": "已关闭武装箱面板并保留箱子"}
+            if monotonic() >= deadline:
+                break
+            sleep(0.3)
+        return {**session.save_image(image), "result": "uncertain", "screen": "武装箱选择",
+                "action": "armament-close", "message": "关闭武装箱面板结果待确认"}
+
     def execute(self, session, action, value):
         reader = session.preparation_reader()
         image = session.preparation_frame()
         # 防：开箱与选项点击坐标只适用于 1920×1080。
         if image.shape[:2] != (1080, 1920):
             raise ValueError("武装箱操作要求 1920×1080 截图")
+        if action == "close":
+            return self.close(session, reader, image)
         if action == "open":
             scene = session.preparation_scene(image)
             if scene["screen"] != "备战" or scene["shop"] != "closed" or not is_box(reader, image, value):

@@ -25,15 +25,31 @@ EQUIPMENT_SCORE = 0.9
 NAME_CORRECTIONS = {"刻律德": "刻律德菈"}
 
 
+GOLD_TIGHT = (1638, 900, 40, 45)
+
+
+def read_gold(image, reader):
+    """金币：先按原区域直接认，读不到再换贴近数字的窄区域。
+
+    个位数放大后会被宝箱图标边缘干扰（12-10 实机帧 22.png 的 1 放大读成 '>1|'，原区域读到 1），
+    所以这里不做放大，改用窄区域重读。
+    """
+    value = reader.integer(image, "gold", NUMBERS["gold"])
+    if value is not None:
+        return value
+    return reader.integer(image, "gold 窄区域", GOLD_TIGHT)
+
+
 def read_refresh(image, reader):
     reader.load_ocr()
     title = re.sub(r"\s+", "", reader.text(image, "刷新按钮", REFRESH_LABEL))
     mode = {"免费刷新": "free", "刷新": "paid"}.get(title, "unknown")
-    count = reader.integer(image, "免费次数", FREE_COUNT) if mode == "free" else None
-    cost = reader.integer(image, "刷新费用", REFRESH_COST) if mode == "paid" else None
+    # 防：刷新按钮上是贴着金币图标的小字，直接认得 '+'（12-08 实机帧 28.png 费用 3 读空），放大后再认。
+    count = reader.integer(image, "免费次数", FREE_COUNT, enlarged=True) if mode == "free" else None
+    cost = reader.integer(image, "刷新费用", REFRESH_COST, enlarged=True) if mode == "paid" else None
     return {"refresh_mode": mode, "refresh_cost": 0 if mode == "free" else cost,
             "free_refreshes": 0 if mode == "paid" else count,
-            "gold": reader.integer(image, "gold", NUMBERS["gold"])}
+            "gold": read_gold(image, reader)}
 
 
 def complete(result):

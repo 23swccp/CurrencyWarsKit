@@ -74,7 +74,7 @@ class AutoRoundTests(unittest.TestCase):
                 patch("flow.auto_round.fill") as fill:
             result = run(session, start_node="2-6")
         self.assertEqual((result["result"], result["node"]), ("success", "2-7"))
-        armament.assert_called_once_with(session, start_node="2-6")
+        armament.assert_called_once_with(session, start_node="2-6", equipment=None)
         fill.assert_not_called()
         session.start_battle.assert_not_called()
 

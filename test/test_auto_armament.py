@@ -11,6 +11,54 @@ def board(box=True):
 
 
 class AutoArmamentTests(unittest.TestCase):
+    def test_user_equipment_goes_first_in_priority(self):
+        session = service.Session(1, "framepool")
+        session.observe = Mock(return_value=board())
+        session.armament_action = Mock(side_effect=[{"result": "success"}, {"result": "success", "name": "绝对热量"}])
+        session.enter_preparation = Mock(return_value=board(False))
+        result = run(session, equipment=["absolute_heat"])
+        self.assertEqual(result["opened"], [{"slot": "bench_1", "name": "绝对热量"}])
+        session.armament_action.assert_any_call("priority", ("absolute_heat", *EQUIPMENT))
+
+    def test_keeps_box_when_target_absent_by_closing_panel(self):
+        """箱里没有想要的装备时点左下角关掉面板、保留箱子，并继续处理其它箱子。"""
+        session = service.Session(1, "framepool")
+        two = {"result": "success", "screen": "备战", "shop": "closed",
+               "slots": {"bench_1": {"kind": "armament"}, "bench_2": {"kind": "armament"}}}
+        session.observe = Mock(side_effect=[two, two, dict(two, slots={"bench_1": {"kind": "armament"}, "bench_2": None})])
+        session.armament_action = Mock(side_effect=[
+            {"result": "success"},
+            {"result": "failed", "reason": "no_match"},
+            {"result": "success", "screen": "备战"},
+            {"result": "success"},
+            {"result": "success", "name": "折叠小刀"}])
+        session.enter_preparation = Mock(return_value=board(False))
+        result = run(session, equipment=["absolute_heat"])
+        self.assertEqual(session.armament_action.call_args_list[2], call("close", None))
+        self.assertEqual(result["missed"][0], {"slot": "bench_1", "skipped": True})
+        self.assertEqual(result["opened"][0]["slot"], "bench_2")
+
+    def test_close_failure_returns_uncertain_instead_of_selecting_default(self):
+        session = service.Session(1, "framepool")
+        session.observe = Mock(return_value=board())
+        session.armament_action = Mock(side_effect=[
+            {"result": "success"},
+            {"result": "failed", "reason": "no_match"},
+            {"result": "uncertain", "message": "关闭武装箱面板结果待确认"}])
+        result = run(session, equipment=["absolute_heat"])
+        self.assertEqual(result["result"], "uncertain")
+        self.assertEqual(result["pending_box"], "bench_1")
+
+
+        session = service.Session(1, "framepool")
+        session.observe = Mock(return_value=board())
+        session.armament_action = Mock(side_effect=[
+            {"result": "success"},
+            {"result": "uncertain", "reason": "equipment_unknown", "message": "武装箱装备图标待确认"}])
+        result = run(session, equipment=["absolute_heat"])
+        self.assertEqual(result["result"], "uncertain")
+        self.assertEqual(session.armament_action.call_count, 2)
+
     def test_opens_selects_and_reobserves(self):
         session = service.Session(1, "framepool")
         session.observe = Mock(return_value=board())

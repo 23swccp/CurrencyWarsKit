@@ -98,6 +98,8 @@ class Session:
         self.foreground_waiters = 0
         self.stopping = False
         self.operation = None
+        # 备战入场是否自动合成装备；刷开局到目标节点即放弃，由刷局入口临时关闭。
+        self.synthesize_equipment = True
         self.screenshot_count = 0
         self.error = None
         self.image_size = None
@@ -305,28 +307,34 @@ class Session:
         self.collector.request()
         result["collection"] = {"state": "waiting", "pending": True}
 
-    def move_character(self, source, target):
+    def move_character(self, source, target, backstage=None):
         from game.slots import SLOTS, SLOTS_BY_BACKSTAGE
         from screens.preparation import backstage_size
 
         size, positions = self.image_size, SLOTS
         if source.startswith("back_") or target.startswith("back_"):
-            image = self.preparation_frame()
-            page = self.preparation_reader().page(image)
-            # 防：展开商店或离开备战后，后台使用不同坐标。
-            if page["result"] != "success":
-                return {**self.save_image(image), **page, "result": "failed", "needs_ai": True,
-                        "message": "后台拖动要求商店收起的备战画面"}
-            count = backstage_size(image)
-            # 防：两套后台布局未分清，槽位坐标待确认。
+            image = None
+            count = backstage
+            # 防：调用方没有背景格数（CLI 单次移动）时才重新截图判定。
             if count is None:
-                return {**self.save_image(image), "result": "uncertain", "screen": "备战", "needs_ai": True,
-                        "message": "后台槽位布局待确认"}
-            size, positions = image.shape[1::-1], SLOTS_BY_BACKSTAGE[count]
-            # 防：CLI 可以接受 back_7，但六格后台没有这一格。
-            if source not in positions or target not in positions:
-                return {**self.save_image(image), "result": "failed", "screen": "备战", "needs_ai": True,
-                        "message": "当前备战布局没有指定的槽位"}
+                image = self.preparation_frame()
+                page = self.preparation_reader().page(image)
+                # 防：展开商店或离开备战后，后台使用不同坐标。
+                if page["result"] != "success":
+                    return {**self.save_image(image), **page, "result": "failed", "needs_ai": True,
+                            "message": "后台拖动要求商店收起的备战画面"}
+                size = image.shape[1::-1]
+                count = backstage_size(image)
+                # 防：两套后台布局未分清，槽位坐标待确认。
+                if count is None:
+                    return {**self.save_image(image), "result": "uncertain", "screen": "备战", "needs_ai": True,
+                            "message": "后台槽位布局待确认"}
+            if source not in SLOTS_BY_BACKSTAGE[count] or target not in SLOTS_BY_BACKSTAGE[count]:
+                # 防：CLI 可以接受 back_7，但六格后台没有这一格。格数由调用方传入时没有当前画面。
+                detail = {"result": "failed", "screen": "备战", "needs_ai": True,
+                          "message": "当前备战布局没有指定的槽位"}
+                return detail if image is None else {**self.save_image(image), **detail}
+            positions = SLOTS_BY_BACKSTAGE[count]
         return game_input.move(self.controller, size, self.capture, source, target, positions)
 
     def shop(self, target):
@@ -705,6 +713,7 @@ ROUTES = {
     "/armament-open": lambda s, d: s.run("armament-open", lambda: s.armament_action("open", d["slot"])),
     "/armament-choose": lambda s, d: s.run("armament-choose", lambda: s.armament_action("choose", d["option"])),
     "/armament-priority": lambda s, d: s.run("armament-priority", lambda: s.armament_action("priority", d["equipment"])),
+    "/armament-close": lambda s, d: s.run("armament-close", lambda: s.armament_action("close", None)),
     "/special-use": lambda s, d: s.run("special-use", lambda: s.special_action("use", d["item"], d["target"])),
     "/special-choose": lambda s, d: s.run("special-choose", lambda: s.special_action("choose", d["option"])),
     "/buy": lambda s, d: s.run("buy", lambda: s.buy_character(d["slot"])),

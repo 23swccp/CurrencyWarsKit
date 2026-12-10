@@ -7,8 +7,8 @@ from game.input import ERRORS
 from screens.battle import INTERVAL, capture
 
 
-def run(session, start_node=None, plan=None):
-    result = round_once(session, start_node, plan) if plan is not None else round_once(session, start_node)
+def run(session, start_node=None, plan=None, equipment=None):
+    result = round_once(session, start_node, plan, equipment)
     if result["result"] != "success" or result["screen"] not in {"战斗", "本场结算"}:
         return result
     steps = result["steps"]

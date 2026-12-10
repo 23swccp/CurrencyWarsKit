@@ -1,5 +1,6 @@
 """装备素材加载与图标匹配。"""
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -8,6 +9,13 @@ from PIL import Image
 
 ASSETS = Path(__file__).resolve().parents[2] / "asset" / "equipment"
 SAMPLES = ASSETS.parent / "equipment_samples"
+NAMES = ASSETS.parents[1] / "data" / "equipment_names.json"
+
+
+def equipment_names():
+    """用图鉴中文名显示装备。图鉴尚未整理的素材显示其识别 ID。"""
+    names = json.loads(NAMES.read_text(encoding="utf-8"))
+    return {path.stem: names.get(path.stem, path.stem) for path in sorted(ASSETS.glob("*.png"))}
 
 
 class Equipment:

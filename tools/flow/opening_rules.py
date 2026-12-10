@@ -89,6 +89,9 @@ def validate(plan, names, *, ready=True):
         kind = node.get("kind")
         if not isinstance(kind, str) or kind not in LABELS:
             raise ValueError(f"节点 {node_id} 使用了不支持的类型 {kind!r}")
+        # 防：旧方案仍可能包含 1-3 之后才能判断的补给候选。
+        if ready and kind in {"character_candidate", "equipment_candidate"}:
+            raise ValueError(f"刷开局截至 1-3 备战，请移除节点 {node_id}（{LABELS[kind]}）并重新连接分支")
         if "position" in node:
             position = node["position"]
             if (not isinstance(position, list) or len(position) != 2
