@@ -10,7 +10,7 @@ import tempfile
 
 from PySide6.QtCore import QPointF, Qt, QProcess
 from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPixmap
-from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QDialog, QFileDialog, QListWidget,
                                QMainWindow, QMessageBox, QPushButton, QVBoxLayout, QWidget)
 
 from gui_style import DARK_STYLE
@@ -37,7 +37,7 @@ class ServiceStatus(QLabel):
 
 
 class Window(QMainWindow):
-    def __init__(self):
+    def __init__(self, *, workspace_root=ROOT):
         super().__init__()
         self.setWindowTitle("CurrencyWarsKit · 刷取开局")
         self.logo = QPixmap(str(ROOT / "asset" / "logo.png"))
@@ -47,10 +47,10 @@ class Window(QMainWindow):
         self.processes = {}
         self.pending_game_action = None
         self.opening_plan_path = None
-        self.build_ui()
+        self.build_ui(workspace_root)
         self.run_cli("status", ["status"])
 
-    def build_ui(self):
+    def build_ui(self, workspace_root):
         root = QWidget()
         root.setObjectName("root")
         self.setCentralWidget(root)
@@ -91,16 +91,19 @@ class Window(QMainWindow):
             control.setFixedSize(86, 32)
             self.opening_editor.run_controls.addWidget(control)
         self.stop_button.hide()
+        from plan_library import PlanLibrary
         file_menu = self.menuBar().addMenu("文件(&F)")
+        new = file_menu.addAction("新建方案", self.opening_editor.new)
+        new.setShortcut(QKeySequence.StandardKey.New)
+        self.library = PlanLibrary(self.opening_editor, file_menu, workspace_root)
         for label, shortcut, action in (
-            ("新建方案", QKeySequence.StandardKey.New, self.opening_editor.new),
-            ("打开方案…", QKeySequence.StandardKey.Open, self.opening_editor.open),
             ("保存", QKeySequence.StandardKey.Save, self.opening_editor.save),
             ("另存为…", QKeySequence.StandardKey.SaveAs, lambda: self.opening_editor.save(save_as=True)),
         ):
             item = file_menu.addAction(label)
             item.setShortcut(QKeySequence(shortcut))
             item.triggered.connect(action)
+        file_menu.addAction("跨阶段判断示例", self.opening_editor.example)
         edit_menu = self.menuBar().addMenu("编辑(&E)")
         undo_action = edit_menu.addAction("撤销\tCtrl+Z", self.opening_editor.undo)
         redo_action = edit_menu.addAction("重做\tCtrl+Y", self.opening_editor.redo)
@@ -112,6 +115,7 @@ class Window(QMainWindow):
         edit_menu.aboutToShow.connect(update_edit_menu)
         tools_menu = self.menuBar().addMenu("工具(&T)")
         tools_menu.addAction(self.opening_editor.preview_action)
+        self.rotate_action = tools_menu.addAction("轮换运行…", self.rotate_openings)
         tools_menu.addSeparator()
         self.stop_action = tools_menu.addAction("停止服务", self.stop_button.click)
 
@@ -134,6 +138,44 @@ class Window(QMainWindow):
             event.ignore()
             return
         super().closeEvent(event)
+
+    def rotate_openings(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("轮换运行已保存的方案")
+        dialog.resize(570, 360)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("每个方案尝试一局。重开后轮到下一项，保留时结束。"))
+        layout.addWidget(QLabel("拖动可排序，重复添加可连续尝试多局。使用磁盘上已保存的版本。"))
+        files = QListWidget()
+        files.setDragDropMode(QListWidget.DragDropMode.InternalMove)
+        layout.addWidget(files)
+        controls = QHBoxLayout()
+        layout.addLayout(controls)
+        add, remove, start = QPushButton("添加方案"), QPushButton("移除"), QPushButton("开始轮换")
+        controls.addWidget(add)
+        controls.addWidget(remove)
+        controls.addStretch()
+        controls.addWidget(start)
+        start.setEnabled(False)
+
+        def append():
+            paths, _ = QFileDialog.getOpenFileNames(dialog, "添加方案", str(self.opening_editor.plan_dir), "开局方案 (*.json)")
+            files.addItems(paths)
+            start.setEnabled(files.count() >= 2)
+
+        def discard():
+            if files.currentRow() >= 0:
+                files.takeItem(files.currentRow())
+                start.setEnabled(files.count() >= 2)
+
+        add.clicked.connect(append)
+        remove.clicked.connect(discard)
+        start.clicked.connect(dialog.accept)
+        if dialog.exec():
+            args = ["opening-run", files.item(0).text()]
+            for index in range(1, files.count()):
+                args.extend(["--then", files.item(index).text()])
+            self.run_cli("opening-run", args)
 
     def start_opening(self):
         if self.processes:
@@ -170,7 +212,7 @@ class Window(QMainWindow):
 
     def launch_cli(self, action, args):
         process = QProcess(self)
-        process.setProgram(sys.executable)
+        process.setProgram(str(Path(sys.executable).with_name("python.exe")))
         process.setArguments([str(CLI), *args])
         process.finished.connect(lambda code, status, name=action: self.finished(name, code))
         process.errorOccurred.connect(lambda error, name=action: self.process_error(name, error))
@@ -206,6 +248,7 @@ class Window(QMainWindow):
         self.stop_action.setEnabled(not service_busy)
         self.settings.setEnabled(not self.processes)
         self.opening_start.setEnabled(not self.processes)
+        self.rotate_action.setEnabled(not self.processes)
 
     def finished(self, action, code):
         # 启动失败已处理，忽略重复或过期的完成信号。
@@ -271,7 +314,9 @@ def require_admin():
                        wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_int)
     launch.restype = ctypes.c_ssize_t
     args = subprocess.list2cmdline([str(Path(__file__).resolve()), marker, *sys.argv[1:]])
-    result = launch(None, "runas", sys.executable, args, str(ROOT), 1)
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    # 本项目 uv 环境的 pythonw 启动器仍会创建控制台，SW_HIDE 隐藏它，Qt 主窗口自行 show。
+    result = launch(None, "runas", str(pythonw), args, str(ROOT), 0)
     if result <= 32:
         if result == 5:
             raise SystemExit("管理员授权已取消或被拒绝。")
@@ -280,13 +325,24 @@ def require_admin():
 
 
 def main():
-    require_admin()
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(filename=LOG_DIR / "gui.log", encoding="utf-8", level=logging.WARNING,
                         format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    app = QApplication(sys.argv)
-    window = Window()
-    window.show()
+    # 防：隐藏控制台后，提权失败和窗口初始化异常无法从终端查看。
+    try:
+        require_admin()
+        app = QApplication(sys.argv)
+        window = Window()
+        window.show()
+        # 防：SW_HIDE 启动时 Windows 会忽略 Qt 首次显示请求，显式显示主窗口，保留隐藏的控制台。
+        ctypes.windll.user32.ShowWindow(wintypes.HWND(int(window.winId())), 5)
+    except SystemExit as error:
+        if error.code:
+            logger.error("桌面启动授权失败：%s", error)
+        raise
+    except Exception:
+        logger.exception("桌面界面启动失败")
+        raise
     return app.exec()
 
 

@@ -19,7 +19,7 @@ def navigator():
     nav.run.side_effect = [{"result": "success", "screen": "首领信息"},
                            {"screen": "投资环境"},
                            {"result": "uncertain", "input_sent": True, "message": "待确认"}]
-    nav.read_affixes.return_value = {"result": "success", "screen": "首领信息", "affixes": ["后台熄火"]}
+    nav.read_affixes.return_value = {"result": "success", "screen": "首领信息", "affixes": ["后台熄火"], "affix_complete": False}
     nav.dismiss_adventure_intro.return_value = None
     return nav
 
@@ -168,10 +168,10 @@ class NativeRerollTests(unittest.TestCase):
         shop.assert_not_called()
 
     def test_affix_matching_does_not_claim_unobserved_absence(self):
-        self.assertEqual(affix_decision("后台", ["后台熄火"])[0], "advance")
-        self.assertEqual(affix_decision("!后台", ["后台熄火"])[0], "restart")
-        self.assertEqual(affix_decision("!后台", ["追忆时耗"])[0], "uncertain")
-        self.assertEqual(affix_decision("后台", ["追忆时耗"])[0], "uncertain")
+        self.assertEqual(affix_decision("后台", ["后台熄火"], complete=False)[0], "advance")
+        self.assertEqual(affix_decision("!后台", ["后台熄火"], complete=False)[0], "restart")
+        self.assertEqual(affix_decision("!后台", ["追忆时耗"], complete=False)[0], "uncertain")
+        self.assertEqual(affix_decision("后台", ["追忆时耗"], complete=False)[0], "uncertain")
 
     def test_environment_patterns_preserve_regular_expressions(self):
         self.assertEqual(environment_patterns("^蓝海$"), ["^蓝海$"])
@@ -240,6 +240,16 @@ class NativeRerollTests(unittest.TestCase):
             result = service.native_reroll(session, options(node="2-6", minimum=60))
         self.assertEqual((result["result"], result["attempt"]), ("success", 2))
         withdraw.assert_called_once_with(session)
+
+    def test_complete_missing_requirement_reaches_attempt_limit(self):
+        session, nav = self.session(), navigator()
+        nav.read_affixes.return_value.update(
+            affixes=["侵蚀·随从强化", "软弱无力", "笑面可惩", "能量逃逸"], affix_complete=True)
+        with patch("flow.native_reroll.Navigator", return_value=nav), self.assertLogs("cw", level="WARNING") as logs:
+            result = service.native_reroll(session, options(affix="后台", attempts=1))
+        self.assertEqual(result["result"], "failed")
+        self.assertEqual(nav.run.call_count, 1)
+        self.assertIn("达到尝试上限：未命中要求的词条：后台", logs.output[0])
 
     def test_unread_exclusion_stops_at_boss_without_selecting(self):
         session, nav = self.session(), navigator()

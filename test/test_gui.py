@@ -11,13 +11,32 @@ from gui import Window
 class StartupTests(unittest.TestCase):
     def test_application_is_not_initialized_before_authorization(self):
         import gui
-        with patch("gui.require_admin", side_effect=SystemExit(1)), patch("gui.QApplication") as app, \
-                patch("gui.Window") as window, patch("gui.logging.basicConfig") as logs:
+        with patch("gui.require_admin", side_effect=SystemExit("未获得管理员权限")), patch("gui.QApplication") as app, \
+                patch("gui.Window") as window, patch("gui.logging.basicConfig"), self.assertLogs("cw.gui") as logs:
             with self.assertRaises(SystemExit):
                 gui.main()
             app.assert_not_called()
             window.assert_not_called()
-            logs.assert_not_called()
+            self.assertIn("桌面启动授权失败：未获得管理员权限", logs.output[0])
+
+    def test_hidden_startup_logs_window_failure(self):
+        import gui
+        with patch("gui.require_admin"), patch("gui.QApplication"), patch("gui.logging.basicConfig"), \
+                patch("gui.Window", side_effect=RuntimeError("窗口初始化异常")), self.assertLogs("cw.gui") as logs:
+            with self.assertRaises(RuntimeError):
+                gui.main()
+        self.assertIn("桌面界面启动失败", logs.output[0])
+        self.assertIn("RuntimeError: 窗口初始化异常", logs.output[0])
+
+    def test_hidden_launch_shows_only_the_main_window(self):
+        import gui
+        with patch("gui.require_admin"), patch("gui.QApplication"), patch("gui.logging.basicConfig"), \
+                patch("gui.Window") as window, patch("gui.ctypes.windll") as dll:
+            window.return_value.winId.return_value = 123
+            gui.main()
+        window.return_value.show.assert_called_once()
+        handle, mode = dll.user32.ShowWindow.call_args.args
+        self.assertEqual((handle.value, mode), (123, 5))
 
     def test_launch_failure_stops_startup(self):
         import gui
@@ -41,7 +60,8 @@ class StartupTests(unittest.TestCase):
                 gui.require_admin()
             self.assertEqual(stopped.exception.code, 0)
             args = subprocess.list2cmdline([str(Path(gui.__file__).resolve()), "--uac-relaunch", "含 空格"])
-            shell.ShellExecuteW.assert_called_once_with(None, "runas", gui.sys.executable, args, str(gui.ROOT), 1)
+            shell.ShellExecuteW.assert_called_once_with(None, "runas", str(Path(gui.sys.executable).with_name("pythonw.exe")),
+                                                       args, str(gui.ROOT), 0)
 
     def test_admin_starts_without_prompt_and_marker_is_removed(self):
         import gui
@@ -75,13 +95,84 @@ class GuiTests(unittest.TestCase):
     def setUp(self):
         self.cli_patch = patch.object(Window, "run_cli")
         self.cli = self.cli_patch.start()
-        self.window = Window()
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.window = Window(workspace_root=self.root)
 
     def tearDown(self):
         if self.window.opening_editor is not None:
             self.window.opening_editor.dirty = False
         self.window.close()
+        self.window.library.timer.stop()
         patch.stopall()
+
+    def load_legacy_affix_plan(self):
+        self.window.opening_editor.load_plan({"version": 1, "name": "新开局方案", "nodes": {
+            "start": {"kind": "start", "next": "affix"},
+            "affix": {"kind": "affix", "branches": [], "otherwise": None},
+        }}, None)
+
+    def test_startup_is_blank_until_example_is_requested(self):
+        editor = self.window.opening_editor
+        self.assertEqual(set(editor.nodes), {"start"})
+        self.assertEqual(set(editor.cards), set(editor.nodes))
+        self.assertFalse(editor.edges)
+        self.assertEqual(editor.name.text(), "新开局方案")
+        self.assertIsNone(editor.path)
+        self.assertFalse(editor.undo_states)
+        self.assertFalse(editor.redo_states)
+        self.assertIsNone(editor.nodes["start"]["next"])
+        self.assertFalse(editor.dirty)
+        files = next(a.menu() for a in self.window.menuBar().actions() if a.text().startswith("文件"))
+        action = next(a for a in files.actions() if a.text() == "跨阶段判断示例")
+        action.trigger()
+        nodes = editor.nodes
+        self.assertEqual(nodes["branch"]["inputs"], ["gate"])
+        self.assertEqual(nodes["gate"]["kind"], "and")
+        self.assertEqual([(nodes[k]["target"], nodes[k].get("stage")) for k in nodes["gate"]["inputs"]],
+                         [("后台熄火", None), ("roller_skates", "1-2"), ("白露", "1-3")])
+        self.assertEqual(len(editor.edges), 5)
+        cards = [editor.cards[k].sceneBoundingRect() for k in nodes["gate"]["inputs"]]
+        self.assertTrue(all(a.bottom() < b.top() for a, b in zip(cards, cards[1:])))
+        for source in nodes["gate"]["inputs"]:
+            self.assertIn((source, ("value", "gate")), editor.edges)
+            self.assertLess(editor.cards[source].sceneBoundingRect().right(), editor.cards["gate"].sceneBoundingRect().left())
+        self.assertLess(editor.cards["gate"].sceneBoundingRect().right(), editor.cards["branch"].sceneBoundingRect().left())
+        self.assertFalse(editor.dirty)
+
+    def test_arranging_chained_gates_keeps_center_line(self):
+        editor = self.window.opening_editor
+        editor.example()
+        editor.nodes["invert"] = {"kind": "not", "inputs": ["gate"]}
+        editor.nodes["branch"]["inputs"] = ["invert"]
+        editor.place_cards(all_cards=True)
+        editor.rebuild()
+        centers = [editor.cards[k].sceneBoundingRect().center() for k in ("skates", "gate", "invert")]
+        self.assertEqual(len({p.y() for p in centers}), 1)
+        self.assertTrue(all(a.x() < b.x() for a, b in zip(centers, centers[1:])))
+
+    def test_new_plan_starts_alone_and_keeps_logic_controls(self):
+        from PySide6.QtWidgets import QPushButton
+        editor = self.window.opening_editor
+        editor.new()
+        self.assertIsNone(editor.nodes["start"]["next"])
+        buttons = {b.text(): b for b in editor.findChildren(QPushButton)}
+        with patch("opening_editor.settings", return_value=None):
+            buttons["条件"].click()
+        self.assertFalse(editor.dirty)
+        self.assertEqual(set(editor.nodes), {"start"})
+        with patch("opening_editor.settings", return_value=dict(field="affix", target="后台熄火")):
+            buttons["条件"].click()
+        menu = buttons["逻辑门"].menu()
+        from flow import logic
+        self.assertCountEqual([a.text() for a in menu.actions()], [logic.LABELS[k] for k in logic.INPUTS])
+        next(a for a in menu.actions() if a.text() == logic.LABELS["xor"]).trigger()
+        self.assertCountEqual([n["kind"] for n in editor.nodes.values()], ["start", "condition", "xor"])
+        editor.undo()
+        self.assertCountEqual([n["kind"] for n in editor.nodes.values()], ["start", "condition"])
 
     def test_compact_toolbar_keeps_brand_in_title_bar(self):
         from PySide6.QtWidgets import QLabel
@@ -131,6 +222,7 @@ class GuiTests(unittest.TestCase):
         self.assertTrue(window.opening_start.isVisible())
 
     def test_toolbar_rename_zoom_and_delete(self):
+        self.load_legacy_affix_plan()
         from PySide6.QtCore import Qt
         from PySide6.QtTest import QTest
         self.window.show_opening_editor()
@@ -272,6 +364,7 @@ class GuiTests(unittest.TestCase):
         self.assertTrue(self.window.stop_button.isEnabled())
 
     def test_right_clicking_node_choice_previews_without_changing_selection(self):
+        self.load_legacy_affix_plan()
         from PySide6.QtCore import QEvent, QPointF, QTimer, Qt
         from PySide6.QtGui import QContextMenuEvent, QMouseEvent
         from PySide6.QtWidgets import QDialog, QLabel
@@ -344,14 +437,12 @@ class GuiTests(unittest.TestCase):
             self.assertFalse(editor.dirty)
             self.assertEqual(read_json(editor.path), editor.plan)
             editor.rename("同一文件的新名称")
-            with patch("opening_editor.QFileDialog.getOpenFileName", return_value=(str(editor.path), "")), \
-                    patch("opening_editor.QMessageBox.question", return_value=QMessageBox.StandardButton.Save):
-                editor.open()
+            with patch("opening_editor.QMessageBox.question", return_value=QMessageBox.StandardButton.Save):
+                editor.open(editor.path)
             self.assertEqual(editor.plan["name"], "同一文件的新名称")
             editor.rename("仅在内存中")
-            with patch("opening_editor.QFileDialog.getOpenFileName", return_value=(str(editor.path), "")), \
-                    patch("opening_editor.QMessageBox.question", return_value=QMessageBox.StandardButton.Discard):
-                editor.open()
+            with patch("opening_editor.QMessageBox.question", return_value=QMessageBox.StandardButton.Discard):
+                editor.open(editor.path)
             self.assertEqual(editor.plan["name"], "同一文件的新名称")
 
     def test_stage_nodes_from_next_menu_and_insert_on_edge(self):
@@ -433,6 +524,7 @@ class GuiTests(unittest.TestCase):
         self.assertFalse(description.isVisible())
 
     def test_inspector_keyboard_menu_and_close_button(self):
+        self.load_legacy_affix_plan()
         from PySide6.QtCore import QPoint
         from PySide6.QtGui import QContextMenuEvent
         from PySide6.QtWidgets import QToolButton
@@ -478,8 +570,7 @@ class GuiTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "旧方案.json"
             path.write_text(json.dumps(stored, ensure_ascii=False), encoding="utf-8")
-            with patch("opening_editor.QFileDialog.getOpenFileName", return_value=(str(path), "")):
-                editor.open()
+            editor.open(path)
             self.assertEqual(editor.nodes["boss"]["kind"], "character_candidate")
             self.assertIn("草稿暂不能运行", self.preview_text())
             self.assertTrue(editor.save())
@@ -855,6 +946,7 @@ class GuiTests(unittest.TestCase):
             detail_area = dialog.findChild(QScrollArea, "environmentDetailArea")
             dialog.resize(900, 360)
             self.app.processEvents()
+            observed["background"] = detail.palette().window().color().name()
             scrollbar = detail_area.verticalScrollBar()
             scrollbar.setValue(scrollbar.maximum())
             observed.update(count=choices.count(), icon=item.icon().isNull(),
@@ -869,6 +961,7 @@ class GuiTests(unittest.TestCase):
         editor.edit_environment("env", None, None)
         self.assertEqual(observed["count"], len(editor.environments))
         self.assertEqual(observed["initial_detail"], "")
+        self.assertEqual(observed["background"], "#242933")
         self.assertFalse(observed["icon"])
         self.assertFalse(observed["detail"])
         self.assertGreater(observed["height"], 400)
@@ -933,8 +1026,9 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(editor.nodes["env"]["branches"][0]["target"], "custom")
 
     def test_affix_condition_shows_selected_card_details(self):
+        self.load_legacy_affix_plan()
         from PySide6.QtCore import QTimer
-        from PySide6.QtWidgets import QLabel
+        from PySide6.QtWidgets import QLabel, QScrollArea
         from affix_menu import AffixList
         self.window.show_opening_editor()
         editor = self.window.opening_editor
@@ -949,12 +1043,21 @@ class GuiTests(unittest.TestCase):
             seen["initial"] = (title.text(), description.text())
             choices.setCurrentRow(1)
             seen["selected"] = (title.text(), description.text())
+            area = dialog.findChild(QScrollArea, "affixDetailArea")
+            seen["background"] = area.widget().grab().toImage().pixelColor(5, 5).name()
+            for key, label in (("title", title), ("text", description)):
+                image = label.grab().toImage()
+                seen[key] = max(image.pixelColor(x, y).lightness()
+                                for y in range(image.height()) for x in range(image.width()))
             dialog.accept()
 
         QTimer.singleShot(0, choose)
         editor.add_branch()
         self.assertEqual(seen["initial"], ("", ""))
         self.assertEqual(seen["selected"], ("随从强化", editor.descriptions["随从强化"]))
+        self.assertEqual(seen["background"], "#242933")
+        self.assertGreater(seen["title"], 160)
+        self.assertGreater(seen["text"], 190)
         self.assertEqual(editor.nodes["affix"]["branches"][0]["target"], "随从强化")
     def test_canvas_condition_icons_and_next_buttons_keep_hover_labels(self):
         from PySide6.QtWidgets import QGraphicsSimpleTextItem
@@ -1013,6 +1116,7 @@ class GuiTests(unittest.TestCase):
             self.assertIn(expected, QToolTip.text())
 
     def test_add_next_releases_mouse_before_opening_menu(self):
+        self.load_legacy_affix_plan()
         from PySide6.QtCore import QPoint, QTimer, Qt
         from PySide6.QtTest import QTest
         from opening_editor import AddNext
@@ -1040,6 +1144,7 @@ class GuiTests(unittest.TestCase):
         menu.assert_not_called()
 
     def test_grey_next_affix_is_clickable_and_connected(self):
+        self.load_legacy_affix_plan()
         from PySide6.QtCore import QPoint, QTimer, Qt
         from PySide6.QtTest import QTest
         from PySide6.QtWidgets import QStyle, QStyleOptionMenuItem
@@ -1114,6 +1219,7 @@ class GuiTests(unittest.TestCase):
                          {"affix", "partner", "environment", "environment_select", "equipment_owned"})
 
     def test_add_next_creates_and_connects_in_one_undo_step(self):
+        self.load_legacy_affix_plan()
         from PySide6.QtCore import QTimer, Qt
         from PySide6.QtTest import QTest
         from opening_editor import AddNext
@@ -1284,6 +1390,7 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(suggest(nodes, "boss", set()), {})
 
     def test_right_click_empty_canvas_creates_independent_node_at_zoomed_position(self):
+        self.load_legacy_affix_plan()
         from PySide6.QtCore import QPoint, QTimer, Qt
         from PySide6.QtGui import QContextMenuEvent
         from PySide6.QtTest import QTest
@@ -1316,6 +1423,35 @@ class GuiTests(unittest.TestCase):
         editor.undo()
         self.assertNotIn(added, editor.nodes)
 
+    def test_next_menu_only_creates_environment_selection_and_keeps_old_links(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from PySide6.QtCore import QPoint
+        from opening_editor import NextMenu
+        editor = self.window.opening_editor
+        editor.load_plan({"version": 1, "name": "候选检查", "nodes": {
+            "start": {"kind": "start", "next": None},
+            "env": {"kind": "environment", "branches": [
+                {"mode": "absent", "target": "旧目标", "next": "keep"}], "otherwise": "keep"},
+            "keep": {"kind": "keep"}}}, None)
+
+        def choose(menu, position):
+            labels = [a.text() for a in menu.actions() if a.text().startswith("新建 投资环境")]
+            self.assertEqual(labels, ["新建 投资环境选择"])
+            links = next(a.menu() for a in menu.actions() if a.text() == "连接已有节点")
+            return next(a for a in links.actions() if a.text() == "投资环境 · env")
+
+        with patch.object(NextMenu, "exec", choose):
+            editor.port_menu("start", "next", QPoint())
+        with TemporaryDirectory() as directory:
+            editor.path = Path(directory) / "旧方案.json"
+            self.assertTrue(editor.save())
+            editor.open(editor.path)
+        self.assertEqual(editor.nodes["env"]["branches"], [
+            {"mode": "absent", "target": "旧目标", "next": "keep"}])
+        self.assertEqual(editor.nodes["start"]["next"], "env")
+        self.assertEqual(editor.nodes["env"]["kind"], "environment")
+
     def test_add_independent_node_and_undo(self):
         from PySide6.QtCore import QPoint, QTimer, Qt
         from PySide6.QtTest import QTest
@@ -1324,17 +1460,18 @@ class GuiTests(unittest.TestCase):
 
         def choose():
             menu = self.app.activePopupWidget()
-            menu.setActiveAction(next(item for item in menu.actions() if item.text() == '投资环境'))
+            menu.setActiveAction(next(item for item in menu.actions() if item.text() == '投资环境选择'))
             QTest.keyClick(menu, Qt.Key.Key_Return)
 
         QTimer.singleShot(0, choose)
         editor.add_node_menu(QPoint(100, 100))
-        new = next(key for key, node in editor.nodes.items() if node['kind'] == 'environment')
+        new = next(key for key, node in editor.nodes.items() if node['kind'] == 'environment_select')
         self.assertIsNone(editor.nodes[new]['otherwise'])
         editor.undo()
         self.assertNotIn(new, editor.nodes)
 
     def test_drag_to_empty_creates_node_near_drop_and_undoes_together(self):
+        self.load_legacy_affix_plan()
         from PySide6.QtCore import QPoint, QTimer, Qt
         from PySide6.QtTest import QTest
         self.window.show_opening_editor()
@@ -1382,6 +1519,60 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(editor.conditions.count(), 1)
         self.assertTrue(editor.branch_controls.isVisible())
 
+    def test_toolbar_places_logic_to_left_and_drag_only_highlights_valid_inputs(self):
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtTest import QTest
+        from opening_editor import NextMenu
+        from logic_editor import BLUE
+        self.window.show_opening_editor()
+        editor = self.window.opening_editor
+        editor.new()
+
+        def choose_branch(menu, position):
+            return next(a for a in menu.actions() if a.text() == "新建 条件分支")
+
+        with patch.object(NextMenu, "exec", choose_branch):
+            editor.port_menu("start", "next", QPoint())
+        self.app.processEvents()
+        branch_id = editor.nodes["start"]["next"]
+        self.assertEqual(editor.nodes[branch_id]["kind"], "branch")
+        self.assertEqual(editor.nodes[branch_id]["inputs"], [])
+        branch = editor.cards[branch_id].pos()
+        with patch("opening_editor.settings", return_value=dict(field="affix", target="后台熄火")):
+            editor.add_node("condition")
+            editor.add_node("condition")
+        editor.add_node("and")
+        a, b, gate = list(editor.nodes)[-3:]
+        self.assertEqual(editor.cards[branch_id].pos(), branch)
+        self.assertLess(editor.cards[a].sceneBoundingRect().bottom(), editor.cards[b].y())
+        self.assertLess(editor.cards[a].sceneBoundingRect().right(), editor.cards[gate].x())
+        self.assertLess(editor.cards[gate].sceneBoundingRect().right(), branch.x())
+        canvas = editor.canvas
+        source = canvas.mapFromScene(editor.cards[a].ports["value"].scenePos())
+        QTest.mousePress(canvas.viewport(), Qt.MouseButton.LeftButton, pos=source)
+        for target in [gate, b, gate]:
+            point = canvas.mapFromScene(editor.cards[target].sceneBoundingRect().center())
+            QTest.mouseMove(canvas.viewport(), point)
+            self.assertEqual(editor.cards[gate].drop_highlight, target == gate)
+            self.assertFalse(editor.cards[b].drop_highlight)
+        self.assertEqual(canvas.preview.pen().color().name(), BLUE)
+        path = canvas.preview.path()
+        self.assertEqual(editor.nodes[gate]["inputs"], [])
+        QTest.mouseRelease(canvas.viewport(), Qt.MouseButton.LeftButton, pos=point)
+        self.assertEqual(editor.edges[a, ("value", gate)][1].path(), path)
+        self.assertEqual(editor.nodes[gate]["inputs"], [a])
+        editor.connect_port(a, "value", gate)
+        self.assertEqual(editor.nodes[gate]["inputs"], [a])
+
+    def test_reverse_logic_wire_routes_outside_both_cards(self):
+        editor = self.window.opening_editor
+        editor.example()
+        source, gate = editor.cards["skates"], editor.cards["gate"]
+        source.setPos(gate.x() + 400, gate.y())
+        path = editor.edges["skates", ("value", "gate")][1].shape()
+        for card in (source, gate):
+            self.assertFalse(path.intersects(card.sceneBoundingRect().adjusted(12, 12, -12, -12)))
+
     def test_opening_editor_drag_connects_to_existing_target(self):
         from PySide6.QtCore import QPoint, Qt
         from PySide6.QtTest import QTest
@@ -1403,6 +1594,94 @@ class GuiTests(unittest.TestCase):
         self.assertIn("无法到达", self.preview_text())
         editor.undo()
         self.assertEqual(editor.nodes["boss"]["branches"][0]["next"], "keep")
+
+    def drag_wire(self, key, target, *, cancel=False):
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtTest import QTest
+        editor = self.window.opening_editor
+        self.app.processEvents()
+        canvas = editor.canvas
+        edge = editor.edges[key][1]
+        start = canvas.mapFromScene(edge.path().pointAtPercent(0.5))
+        self.assertIs(canvas.itemAt(start), edge)
+        end = canvas.mapFromScene(editor.cards[target].sceneBoundingRect().center()) if target else QPoint(5, 5)
+        view = canvas.viewport()
+        QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=start)
+        QTest.mouseMove(view, end)
+        self.assertLess(edge.opacity(), 1)
+        highlighted = target and editor.cards[target].drop_highlight
+        if cancel:
+            QTest.keyClick(view, Qt.Key.Key_Escape)
+        QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=end)
+        self.assertIsNone(canvas.preview)
+        self.assertIsNone(canvas.source)
+        self.assertIsNone(canvas.drag_edge)
+        self.assertIsNone(canvas.drop_target)
+        return highlighted
+
+    def test_drag_wire_changes_only_one_exit_and_undoes_once(self):
+        from test_opening_rules import plan
+        editor = self.window.opening_editor
+        editor.load_plan(plan(), None)
+        self.assertTrue(self.drag_wire(("boss", 0), "restart"))
+        self.assertEqual(editor.nodes["boss"]["branches"][0]["next"], "restart")
+        editor.undo()
+        self.assertEqual(editor.nodes["boss"]["branches"][0]["next"], "keep")
+        self.assertFalse(editor.undo_states)
+
+    def test_drag_wire_cancel_and_invalid_target_preserve_connection(self):
+        from test_opening_rules import plan
+        editor = self.window.opening_editor
+        editor.load_plan(plan(), None)
+        key = ("boss", 0)
+        with patch.object(editor, "port_menu") as menu:
+            self.drag_wire(key, None)
+            self.drag_wire(key, "keep")
+            self.assertTrue(self.drag_wire(key, "restart", cancel=True))
+            self.assertFalse(self.drag_wire(key, "boss"))
+            self.assertIn("循环", editor.status.text())
+            self.assertFalse(self.drag_wire(key, "start"))
+            menu.assert_not_called()
+        self.assertIn("开始节点", editor.status.text())
+        self.assertEqual(editor.edges[key][1].opacity(), 1)
+        self.assertEqual(editor.nodes["boss"]["branches"][0]["next"], "keep")
+        self.assertFalse(editor.undo_states)
+
+    def test_drag_blue_wire_preserves_other_targets_and_rejects_full_input(self):
+        editor = self.window.opening_editor
+        editor.example()
+        editor.add_node("or")
+        other = list(editor.nodes)[-1]
+        editor.connect_port("skates", "value", other)
+        editor.add_node("not")
+        new_target = list(editor.nodes)[-1]
+        key = ("skates", ("value", "gate"))
+        self.assertFalse(self.drag_wire(key, "branch"))
+        self.assertIn("恰好", editor.status.text())
+        self.assertIn("skates", editor.nodes["gate"]["inputs"])
+        self.assertTrue(self.drag_wire(key, new_target))
+        self.assertEqual(editor.nodes[other]["inputs"], ["skates"])
+        self.assertEqual(editor.nodes[new_target]["inputs"], ["skates"])
+        self.assertEqual(editor.nodes["gate"]["inputs"], ["boss", "bailu"])
+        self.assertNotIn(key, editor.edges)
+        self.assertIn(("skates", ("value", new_target)), editor.edges)
+        editor.undo()
+        self.assertIn(key, editor.edges)
+        self.assertEqual(editor.nodes["gate"]["inputs"], ["boss", "skates", "bailu"])
+        self.assertEqual(editor.nodes[new_target]["inputs"], [])
+
+    def test_drag_last_blue_input_leaves_editable_empty_branch(self):
+        editor = self.window.opening_editor
+        editor.example()
+        editor.add_node("or")
+        other = list(editor.nodes)[-1]
+        key = ("gate", ("value", "branch"))
+        self.assertTrue(self.drag_wire(key, other))
+        self.assertEqual(editor.nodes["branch"]["inputs"], [])
+        self.assertEqual(editor.nodes[other]["inputs"], ["gate"])
+        editor.undo()
+        self.assertIn(key, editor.edges)
+        self.assertEqual(editor.nodes["branch"]["inputs"], ["gate"])
 
     def test_selecting_wire_and_delete_disconnects_without_deleting_nodes(self):
         from PySide6.QtCore import Qt
@@ -1472,13 +1751,13 @@ class GuiTests(unittest.TestCase):
 
         def choose():
             menu = self.app.activePopupWidget()
-            menu.setActiveAction(next(action for action in menu.actions() if action.text().startswith("投资环境（")))
+            menu.setActiveAction(next(action for action in menu.actions() if action.text().startswith("投资环境选择（")))
             QTest.keyClick(menu, Qt.Key.Key_Return)
 
         QTimer.singleShot(0, choose)
         editor.insert_button.click()
         inserted = editor.nodes["start"]["next"]
-        self.assertEqual(editor.nodes[inserted]["kind"], "environment")
+        self.assertEqual(editor.nodes[inserted]["kind"], "environment_select")
         self.assertEqual(editor.nodes[inserted]["otherwise"], "boss")
         self.assertEqual(editor.nodes[inserted]["branches"], [])
         editor.undo()
@@ -1512,6 +1791,125 @@ class GuiTests(unittest.TestCase):
             self.assertFalse(editor.undo_button.isEnabled())
             self.assertFalse(editor.redo_button.isEnabled())
 
+    def test_library_empty_shortcut_and_save_on_close(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        self.window.show_opening_editor()
+        self.window.activateWindow()
+        self.app.processEvents()
+        editor = self.window.opening_editor
+        QTest.keyClick(editor.canvas, Qt.Key.Key_O, Qt.KeyboardModifier.ControlModifier)
+        menu = self.window.library.menu
+        self.assertIs(self.app.activePopupWidget(), menu)
+        self.assertEqual(menu.activeAction().text(), "打开方案文件夹")
+        QTest.keyClick(menu, Qt.Key.Key_Escape)
+        editor.rename("关闭保存")
+        with patch("opening_editor.QMessageBox.question", return_value=QMessageBox.StandardButton.Save):
+            self.assertTrue(self.window.close())
+        self.assertTrue((self.root / "plan" / "关闭保存.json").is_file())
+        self.assertFalse(self.window.library.timer.isActive())
+
+    def test_library_bad_workspace_or_draft_does_not_block_startup(self):
+        library = self.window.library
+        library.draft.parent.mkdir(parents=True)
+        for path, content, reason in ((library.workspace, "{}", "KeyError"),
+                                      (library.workspace, "[]", "TypeError"),
+                                      (library.draft, "{", "JSONDecodeError")):
+            path.write_text(content, encoding="utf-8")
+            with self.assertLogs("cw.gui", level="ERROR") as logs:
+                window = Window(workspace_root=self.root)
+            self.assertIn(reason, logs.output[0])
+            self.assertIn(path.name, logs.output[0])
+            self.assertIsNone(window.opening_editor.path)
+            self.assertTrue(window.opening_editor.save())
+            self.assertFalse(library.draft.exists())
+            window.close()
+            window.opening_editor.path.unlink()
+
+    def test_library_scans_files_on_startup_and_only_opens_selected_plan(self):
+        from test_opening_rules import plan
+        folder = self.root / "plan"
+        self.assertFalse(self.window.library.menu.actions()[0].isEnabled())
+        (folder / "A&B.JSON").write_text(json.dumps(plan()), encoding="utf-8")
+        (folder / "错误.json").write_text("{", encoding="utf-8")
+        (folder / "笔记.txt").touch()
+        (folder / "目录.json").mkdir()
+        window = Window(workspace_root=self.root)
+        self.addCleanup(window.close)
+        files = window.menuBar().actions()[0].menu()
+        menu = files.actions()[1].menu()
+        self.assertEqual([a.text() for a in menu.actions()], ["A&&B", "错误", "", "打开方案文件夹"])
+        menu.actions()[0].trigger()
+        editor = window.opening_editor
+        self.assertEqual(editor.plan["name"], "词条方案")
+        with patch("opening_editor.QMessageBox.exec"), self.assertLogs("cw.gui", level="ERROR") as logs:
+            menu.actions()[1].trigger()
+        self.assertIn("打开方案 错误.json", logs.output[0])
+        self.assertIn("JSONDecodeError", logs.output[0])
+        self.assertEqual(editor.path, folder / "A&B.JSON")
+        with patch("plan_library.QDesktopServices.openUrl", return_value=True) as show:
+            menu.actions()[-1].trigger()
+            self.assertEqual(show.call_args.args[0].toLocalFile(), folder.as_posix())
+
+    def test_library_save_does_not_overwrite_existing_or_escape_folder(self):
+        editor = self.window.opening_editor
+        existing = editor.plan_dir / "原方案.json"
+        existing.write_text("原内容", encoding="utf-8")
+        for name in ("原方案", "../越界", "C:越界", "CON"):
+            editor.rename(name)
+            with patch("opening_editor.QFileDialog.getSaveFileName", return_value=("", "")) as choose:
+                self.assertFalse(editor.save())
+                choose.assert_called_once()
+        with patch("opening_editor.QFileDialog.getSaveFileName", return_value=(str(existing.with_suffix("")), "")), \
+                patch("opening_editor.QMessageBox.question", return_value=QMessageBox.StandardButton.No):
+            self.assertFalse(editor.save(save_as=True))
+        self.assertEqual(existing.read_text(encoding="utf-8"), "原内容")
+        self.assertFalse((self.root / "越界.json").exists())
+
+    def test_library_restores_last_plan_and_recovers_draft_separately(self):
+        from PySide6.QtTest import QTest
+        editor = self.window.opening_editor
+        library = self.window.library
+        editor.rename("原方案")
+        self.assertTrue(editor.save())
+        saved = editor.path.read_bytes()
+        reopened = Window(workspace_root=self.root)
+        self.assertEqual(reopened.opening_editor.path, editor.path)
+        reopened.close()
+        editor.rename("新草稿")
+        library.timer.setInterval(10)
+        QTest.qWait(60)
+        self.assertTrue(library.draft.exists())
+        self.assertEqual(editor.path.read_bytes(), saved)
+        recovered = Window(workspace_root=self.root)
+        copy = recovered.opening_editor
+        self.assertTrue(copy.dirty)
+        self.assertIsNone(copy.path)
+        self.assertEqual(copy.plan["name"], "新草稿")
+        self.assertTrue(copy.save())
+        self.assertFalse(library.draft.exists())
+        self.assertEqual(editor.path.read_bytes(), saved)
+        recovered.close()
+
+    def test_library_discards_and_undoes_drafts_and_logs_write_failure(self):
+        editor = self.window.opening_editor
+        library = self.window.library
+        editor.rename("草稿")
+        editor.record_change()
+        library.autosave()
+        editor.undo()
+        self.assertFalse(library.draft.exists())
+        editor.redo()
+        with patch("plan_library.write_json", side_effect=OSError("磁盘已满")), self.assertLogs("cw.gui") as logs:
+            library.autosave()
+        self.assertIn("自动保存草稿失败：OSError 磁盘已满", logs.output[0])
+        self.assertTrue(editor.dirty)
+        library.autosave()
+        with patch("opening_editor.QMessageBox.question", return_value=QMessageBox.StandardButton.Discard):
+            editor.new()
+        self.assertFalse(library.draft.exists())
+        self.assertFalse(library.timer.isActive())
+
     def test_file_menu_shortcuts_create_save_and_open_plans(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory
@@ -1524,11 +1922,10 @@ class GuiTests(unittest.TestCase):
         self.app.processEvents()
         viewport = editor.canvas.viewport()
         with TemporaryDirectory() as directory:
-            first = Path(directory) / "first.json"
+            first = editor.plan_dir / "保存方案.json"
             second = Path(directory) / "second.json"
             editor.rename("保存方案")
-            with patch("opening_editor.QFileDialog.getSaveFileName", return_value=(str(first), "")):
-                QTest.keyClick(viewport, Qt.Key.Key_S, Qt.KeyboardModifier.ControlModifier)
+            QTest.keyClick(viewport, Qt.Key.Key_S, Qt.KeyboardModifier.ControlModifier)
             self.assertEqual(json.loads(first.read_text(encoding="utf-8"))["name"], "保存方案")
             editor.name.setFocus()
             editor.name.selectAll()
@@ -1553,13 +1950,22 @@ class GuiTests(unittest.TestCase):
             with patch("opening_editor.QMessageBox.question", return_value=QMessageBox.StandardButton.Discard):
                 QTest.keyClick(viewport, Qt.Key.Key_N, Qt.KeyboardModifier.ControlModifier)
             self.assertEqual(editor.plan["name"], "新开局方案")
+            self.assertEqual(set(editor.nodes), {"start"})
+            self.assertFalse(editor.edges)
+            self.assertFalse(editor.dirty)
+            self.assertFalse(editor.undo_states)
+            self.assertFalse(editor.redo_states)
             self.assertIsNone(editor.path)
-            with patch("opening_editor.QFileDialog.getOpenFileName", return_value=(str(first), "")):
-                QTest.keyClick(viewport, Qt.Key.Key_O, Qt.KeyboardModifier.ControlModifier)
+            QTest.keyClick(viewport, Qt.Key.Key_O, Qt.KeyboardModifier.ControlModifier)
+            menu = self.window.library.menu
+            self.assertIs(self.app.activePopupWidget(), menu)
+            self.assertEqual(menu.activeAction().text(), "保存方案")
+            QTest.keyClick(menu, Qt.Key.Key_Return)
             self.assertEqual(editor.plan["name"], "renamed")
             self.assertEqual(editor.path, first)
 
     def test_edit_menu_reflects_history_and_undoes_changes(self):
+        self.load_legacy_affix_plan()
         self.window.show_opening_editor()
         editor = self.window.opening_editor
         menu = self.window.menuBar().actions()[1].menu()
@@ -1579,6 +1985,7 @@ class GuiTests(unittest.TestCase):
         self.assertIsNone(editor.nodes["start"]["next"])
 
     def test_history_shortcuts_work_in_canvas_without_stealing_text_undo(self):
+        self.load_legacy_affix_plan()
         from PySide6.QtCore import Qt
         from PySide6.QtTest import QTest
         self.window.show_opening_editor()
@@ -1605,6 +2012,7 @@ class GuiTests(unittest.TestCase):
         self.assertIsNone(editor.nodes["start"]["next"])
 
     def test_node_move_preserves_content_history_and_saved_layout(self):
+        self.load_legacy_affix_plan()
         from PySide6.QtCore import QPoint, Qt
         from PySide6.QtTest import QTest
         self.window.show_opening_editor()
@@ -1632,6 +2040,7 @@ class GuiTests(unittest.TestCase):
         self.assertTrue(editor.dirty)
 
     def test_move_after_undo_keeps_redo_and_deleted_node_position(self):
+        self.load_legacy_affix_plan()
         from PySide6.QtCore import QPointF
         self.window.show_opening_editor()
         editor = self.window.opening_editor
@@ -1651,6 +2060,7 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(editor.nodes["affix"]["position"], moved)
 
     def test_automatic_arrangement_does_not_create_history(self):
+        self.load_legacy_affix_plan()
         from PySide6.QtCore import QPointF
         self.window.show_opening_editor()
         editor = self.window.opening_editor
@@ -1661,6 +2071,7 @@ class GuiTests(unittest.TestCase):
         self.assertFalse(editor.undo_button.isEnabled())
 
     def test_layout_move_is_saved_without_an_undo_step(self):
+        self.load_legacy_affix_plan()
         from pathlib import Path
         from tempfile import TemporaryDirectory
         from PySide6.QtCore import QPointF
@@ -1698,7 +2109,7 @@ class GuiTests(unittest.TestCase):
                            for y in range(image.height()) if image.pixelColor(x, y).alpha())
             self.assertLess(brightest(disabled), brightest(normal))
             self.assertFalse(button.isEnabled())
-        editor.connect_port("start", "next", None)
+        editor.add_node("keep")
         self.assertTrue(editor.undo_button.isEnabled())
         self.assertFalse(editor.redo_button.isEnabled())
         editor.undo()
@@ -1738,6 +2149,7 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(editor.name.text(), "词条方案")
 
     def test_right_click_wire_offers_disconnect(self):
+        self.load_legacy_affix_plan()
         from PySide6.QtCore import QTimer, Qt
         from PySide6.QtGui import QContextMenuEvent
         from PySide6.QtTest import QTest
@@ -1777,6 +2189,7 @@ class GuiTests(unittest.TestCase):
         self.assertIn("<b>自定义</b>", editor.selection.text())
 
     def test_empty_condition_node_add_link_opens_branch_editor(self):
+        self.load_legacy_affix_plan()
         from PySide6.QtCore import Qt
         from PySide6.QtTest import QTest
         from opening_editor import AddCondition
@@ -1812,6 +2225,73 @@ class GuiTests(unittest.TestCase):
         view = dialog.findChild(QTextBrowser, "allSteps")
         self.assertTrue(view.isReadOnly())
         return view.toPlainText()
+
+    def test_new_shop_modes_in_canvas_and_preview(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QComboBox, QDialog, QListWidget
+        from opening_preview import route_html
+        from flow.opening_rules import validate
+        editor = self.window.opening_editor
+        editor.load_plan({"version": 1, "name": "买白露", "nodes": {
+            "start": {"kind": "start", "next": "shop"},
+            "shop": {"kind": "shop", "branches": [], "otherwise": None},
+            "keep": {"kind": "keep"}}}, None)
+        editor.cards["shop"].setSelected(True)
+
+        def choose(dialog):
+            box = dialog.findChild(QComboBox, "purchasePolicy")
+            self.assertEqual(box.currentText(), "必须买够")
+            box.setCurrentIndex(box.findData(policy))
+            choices = dialog.findChild(QListWidget, "ownedChoices")
+            choices.setCurrentItem(choices.findItems("白露", Qt.MatchFlag.MatchExactly)[0])
+            return True
+
+        for policy in ("required", "best_effort"):
+            with patch.object(QDialog, "exec", choose):
+                if policy == "required":
+                    editor.add_branch()
+                    editor.connect_port("shop", 0, "keep")
+                else:
+                    editor.edit_condition(0)
+            validate(editor.plan, editor.icons)
+            self.assertEqual(set(editor.cards["shop"].ports), {0})
+            html, links = route_html(editor.plan, editor.icons, editor.branch_label, {})
+            self.assertEqual(("shop", "restart") in links, policy == "required")
+            self.assertIn("必须买够" if policy == "required" else "尽量购买", html)
+            if policy == "required":
+                html, _ = route_html(editor.plan, editor.icons, editor.branch_label, {"shop": "restart"})
+                self.assertIn("放弃本局", html)
+
+    def test_shop_legacy_wiring_survives_cancel_switch_and_undo(self):
+        from PySide6.QtWidgets import QComboBox, QDialog
+        from flow.opening_rules import validate
+        from test_opening_rules import plan
+        editor = self.window.opening_editor
+        data = plan()
+        data["nodes"]["boss"].update(kind="shop", branches=[
+            dict(target="白露", mode="present", quantity=10, refresh_limit=3, next="keep")])
+        editor.load_plan(data, None)
+        editor.cards["boss"].setSelected(True)
+
+        def switch(dialog):
+            box = dialog.findChild(QComboBox, "purchasePolicy")
+            self.assertEqual(box.currentData(), "wired")
+            box.setCurrentIndex(box.findData("best_effort"))
+            return accept
+
+        with patch.object(QDialog, "exec", switch):
+            accept = False
+            editor.edit_condition(0)
+            self.assertEqual(editor.nodes["boss"]["otherwise"], "restart")
+            self.assertFalse(editor.dirty)
+            accept = True
+            editor.edit_condition(0)
+        self.assertNotIn("restart", editor.nodes)
+        self.assertEqual(editor.nodes["boss"]["branches"][0]["next"], "keep")
+        validate(editor.plan, editor.icons)
+        editor.undo()
+        self.assertEqual(editor.nodes["boss"]["otherwise"], "restart")
+        validate(editor.plan, editor.icons)
 
     def test_shop_editor_and_simulated_route(self):
         from PySide6.QtCore import Qt, QUrl
@@ -2011,6 +2491,7 @@ class GuiTests(unittest.TestCase):
             dialog.assert_called_once()
 
     def test_opening_editor_multiple_selection_disables_node_actions(self):
+        self.load_legacy_affix_plan()
         self.window.show_opening_editor()
         editor = self.window.opening_editor
         editor.open_inspector("affix")
@@ -2095,6 +2576,7 @@ class GuiTests(unittest.TestCase):
         self.assertAlmostEqual(editor.canvas.transform().m11(), fitted)
 
     def test_growing_a_node_expands_the_scrollable_canvas(self):
+        self.load_legacy_affix_plan()
         self.window.show_opening_editor()
         editor = self.window.opening_editor
         editor.nodes["affix"]["branches"].extend(

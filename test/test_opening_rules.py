@@ -29,6 +29,24 @@ def plan():
 
 
 class OpeningRulesTests(unittest.TestCase):
+    def test_purchase_policies_and_legacy_exit_conflict(self):
+        data = plan()
+        del data["nodes"]["restart"]
+        order = dict(mode="present", target="白露", quantity=10, refresh_limit=1, next="keep")
+        data["nodes"]["boss"].update(kind="shop", branches=[order], otherwise=None)
+        for policy, expected in (("required", "restart"), ("best_effort", "keep")):
+            order["policy"] = policy
+            for bought in (0, 3, 10):
+                result = evaluate(data, {"shop": {"boss": bought}}, NAMES)
+                self.assertEqual(result["decision"], "keep" if bought == 10 else expected)
+        data["nodes"]["boss"]["otherwise"] = "keep"
+        with self.assertRaisesRegex(ValueError, "购买方式"):
+            validate(data, NAMES)
+        data["nodes"]["boss"]["otherwise"] = None
+        order["policy"] = "invalid"
+        with self.assertRaisesRegex(ValueError, "购买方式"):
+            validate(data, NAMES)
+
     def test_shop_orders_are_validated_and_simulated_by_node(self):
         data = plan()
         order = {"mode": "present", "target": "白露", "quantity": 2, "refresh_limit": 0, "next": "keep"}

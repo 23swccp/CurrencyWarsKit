@@ -23,6 +23,9 @@ CONTINUE = (960, 965)
 OPTIONS = ((440, 530), (960, 530), (1480, 530))
 CONFIRM = (960, 984)
 DISMISS_INTRO = (100, 1000)
+# 两组首领页样本的词条文字均从 x=355 开始，避开难度和首个图标。
+AFFIX_ROI = (347, 958, 850, 51)
+AFFIX_COUNT = 4
 START_PAGE_ATTEMPTS = 3
 START_PAGE_INTERVAL = 0.5
 HOME_START_ATTEMPTS = 3
@@ -397,20 +400,24 @@ class Navigator:
         deadline = monotonic() + 8
         attempts = 0
         while True:
-            rows = self.texts(image, (30, 930, 1170, 100))
-            found, _ = read_affixes({"observed": rows, "complete": False}, names)
+            rows = self.texts(image, AFFIX_ROI)
+            found, complete = read_affixes({"observed": rows, "complete": len(rows) == AFFIX_COUNT}, names)
+            # 防：动画中只显示部分词条，重复文本也不能证明四项已读全。
+            complete = complete and len(found) == AFFIX_COUNT
             attempts += 1
-            # 防：其他词条先出现或目标被遮挡时，继续识别目标而不是立即停止。
-            resolved = bool(found)
-            for branch in branches:
-                if branch["target"] not in found:
-                    resolved = False
+            # 按分支优先级判断。前面的目标尚未读全时不能越过它。
+            selected = "otherwise"
+            for index, branch in enumerate(branches):
+                present = branch["target"] in found
+                if not present and not complete:
+                    selected = None
                     break
-                if branch["mode"] == "present":
+                if present == (branch["mode"] == "present"):
+                    selected = index
                     break
-            if resolved or attempts >= 3 or monotonic() >= deadline:
+            if complete or (branches and selected is not None) or attempts >= 3 or monotonic() >= deadline:
                 break
-            sleep(0.3)
+            sleep(0.8)
             if self.session.stopping:
                 return {"result": "failed", "message": "服务正在停止"}
             image = self.capture_image()
@@ -419,15 +426,11 @@ class Navigator:
                        for text in self.texts(image, (450, 170, 270, 65))):
                 return {**self.session.save_image(image), "result": "uncertain", "message": "未确认首领信息页"}
         result = {**self.session.save_image(image), "screen": "首领信息", "affixes": sorted(found),
-                  "affix_texts": rows}
-        for index, branch in enumerate(branches):
-            # 防：底部可能漏读或合并词条，不能根据未识别到证明缺席。
-            if branch["target"] not in found:
-                return {**result, "result": "uncertain", "message": f"首领词条未完整识别：{branch['target']}"}
-            if branch["mode"] == "present":
-                return {**result, "result": "success", "branch": index,
-                        "message": f"首领词条命中第 {index + 1} 条条件"}
-        return {**result, "result": "success", "branch": "otherwise", "message": "首领词条走其他情况"}
+                  "affix_texts": rows, "affix_complete": complete}
+        if selected is None:
+            return {**result, "result": "uncertain", "message": f"首领词条未完整识别：{branch['target']}"}
+        message = "首领词条走其他情况" if selected == "otherwise" else f"首领词条命中第 {selected + 1} 条条件"
+        return {**result, "result": "success", "branch": selected, "message": message}
 
     def adventure_visible(self, image):
         title = self.texts(image, (700, 450, 250, 70))
@@ -534,14 +537,16 @@ class Navigator:
                     option = matches[0] + 1
                     actual = names[matches[0]]
                     result = self.choose_environment(option, expected=actual)
-                    return {**result, "target": actual if regex else target, "refresh_sent": refresh_sent}
+                    return {**result, "target": actual if regex else target,
+                            "observed_candidates": names, "refresh_sent": refresh_sent}
             count = self.refresh_environment_count(image)
             # 防：次数漏读时不能判断是否还有刷新机会。
             if count is None:
                 return {**self.session.save_image(image), "result": "uncertain", "input_sent": False, "refresh_sent": refresh_sent,
                         "message": "投资环境刷新次数待确认"}
             if count == 0:
-                return {**self.session.save_image(image), "result": "failed", "reason": "no_match", "input_sent": False, "refresh_sent": refresh_sent,
+                return {**self.session.save_image(image), "result": "failed", "reason": "no_match",
+                        "observed_candidates": names, "input_sent": False, "refresh_sent": refresh_sent,
                         "message": "投资环境未命中，刷新次数已用尽"}
             # 防：读取刷新次数期间服务停止，不再刷新环境。
             if self.session.stopping:
@@ -621,11 +626,12 @@ class Navigator:
             nodes = [(node.name, node.completed) for node in detail.nodes] if detail else None
             return {**self.session.save_image(image), "result": "uncertain", "needs_ai": True,
                     "action": "choose_environment", "option": option, "input_sent": True,
-                    "random_environment": revealed,
+                    "random_environment": revealed, "target": titles[0],
                     "pipeline": {"succeeded": job.succeeded, "nodes": nodes},
                     "message": "随机环境确认后请查看备战和开场说明" if job.succeeded else "随机环境确认结果待核对"}
         self.click(*DISMISS_INTRO)
         return {**self.session.capture(), "result": "uncertain", "action": "choose_environment",
+                "target": titles[0],
                 "option": option, "input_sent": True,
                 "message": "已确认投资环境，等待 4 秒后点击一次左下角；请查看截图确认备战页"}
 

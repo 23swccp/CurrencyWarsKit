@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from game.traits import roster
+from flow import logic
 
 AFFIX_DIR = Path(__file__).resolve().parents[2] / "asset" / "gui" / "affixes"
 ENVIRONMENT_DIR = Path(__file__).resolve().parents[2] / "asset" / "gui" / "environments"
@@ -15,6 +16,9 @@ LABELS = {"start": "开始", "shop": "刷商店", "affix": "首领词条", "envi
           **{kind: f"打到 {target}" for kind, target in ADVANCE_TARGETS.items()},
           "restart": "重开", "keep": "保留开局"}
 JUDGMENTS = frozenset(LABELS).difference(ADVANCE_TARGETS, ("start", "restart", "keep"))
+
+
+LABELS.update(logic.LABELS)
 
 
 def catalog():
@@ -44,7 +48,20 @@ def read_json(path):
         raise ValueError("JSON 嵌套过深") from error
 
 
+SHOP_POLICIES = {"required": "必须买够", "best_effort": "尽量购买"}
+
+
+def shop_policy(node):
+    if node["kind"] == "shop" and node["branches"]:
+        return node["branches"][0].get("policy")
+    return None
+
+
 def exits(node):
+    if shop_policy(node):
+        return [(0, node["branches"][0]["next"])]
+    if node["kind"] == "branch":
+        return [(port, node[port]) for port in logic.PORTS]
     if node["kind"] == "start" or node["kind"] in ADVANCE_TARGETS:
         return [("next", node["next"])]
     if node["kind"] in JUDGMENTS:
@@ -57,21 +74,25 @@ def layers(nodes):
     """按最长前驱路径分层，同时检查自连和循环。"""
     incoming = dict.fromkeys(nodes, 0)
     levels = dict.fromkeys(nodes, 0)
-    for node in nodes.values():
+    following = defaultdict(list)
+    for key, node in nodes.items():
         for _, target in exits(node):
             if target is not None:
+                following[key].append(target)
                 incoming[target] += 1
+        for ref in logic.inputs(node):
+            following[ref].append(key)
+            incoming[key] += 1
     ready = deque(node_id for node_id, count in incoming.items() if count == 0)
     visited = 0
     while ready:
         node_id = ready.popleft()
         visited += 1
-        for _, target in exits(nodes[node_id]):
-            if target is not None:
-                levels[target] = max(levels[target], levels[node_id] + 1)
-                incoming[target] -= 1
-                if incoming[target] == 0:
-                    ready.append(target)
+        for target in following[node_id]:
+            levels[target] = max(levels[target], levels[node_id] + 1)
+            incoming[target] -= 1
+            if incoming[target] == 0:
+                ready.append(target)
     # 防：方案文件或端口连线可引入无法到达终点的循环。
     if visited != len(nodes):
         raise ValueError("方案存在自连或循环")
@@ -101,6 +122,8 @@ def validate(plan, names, *, ready=True):
             if (not isinstance(position, list) or len(position) != 2
                     or any(type(v) not in (int, float) or not -100000 <= v <= 100000 for v in position)):
                 raise ValueError(f"节点 {node_id} 的坐标无效")
+        if kind in logic.LABELS:
+            logic.check(node_id, node, nodes, names, ready)
         if kind == "start":
             starts.append(node_id)
         if (kind == "start" or kind in ADVANCE_TARGETS) and "next" not in node:
@@ -119,6 +142,9 @@ def validate(plan, names, *, ready=True):
             # 防：导入的商店节点会触发购买与付费刷新，必须明确唯一目标和次数。
             if kind == "shop" and branches:
                 order = branches[0]
+                # 防：购买方式决定未达标时的行为，不能同时指定另一条未买够连线。
+                if "policy" in order and (order["policy"] not in tuple(SHOP_POLICIES) or node["otherwise"] is not None):
+                    raise ValueError(f"节点 {node_id} 的购买方式无效或与未买够出口冲突")
                 if (len(branches) != 1 or order["mode"] != "present" or order["target"] not in roster()[0]
                         or type(order.get("quantity")) is not int or not 1 <= order["quantity"] <= 2147483647
                         or type(order.get("refresh_limit")) is not int or not 0 <= order["refresh_limit"] <= 2147483647):
@@ -131,8 +157,11 @@ def validate(plan, names, *, ready=True):
                 raise ValueError(f"节点 {node_id} 的出口 {port} 指向不存在的节点")
             if target is not None and nodes[target].get("kind") == "start":
                 raise ValueError("开始节点不能接收连线")
-            if ready and target is None:
+            if target is not None and nodes[target]["kind"] in logic.DATA:
+                raise ValueError("执行线不能连接布尔节点")
+            if ready and target is None and port != "unknown":
                 label = f"条件 {port + 1}" if isinstance(port, int) else "其他情况" if port == "otherwise" else "下一步"
+                label = logic.PORTS.get(port, label)
                 raise ValueError(f"{LABELS[node['kind']]}节点 {node_id} 的「{label}」出口未连接")
     if len(starts) != 1:
         raise ValueError("方案必须恰有一个开始节点")
@@ -144,7 +173,8 @@ def validate(plan, names, *, ready=True):
             node_id = pending.pop()
             if node_id not in reached:
                 reached.add(node_id)
-                pending.extend(target for _, target in exits(nodes[node_id]))
+                pending.extend(target for _, target in exits(nodes[node_id]) if target is not None)
+                pending.extend(logic.inputs(nodes[node_id]))
         if reached != nodes.keys():
             raise ValueError("方案存在从开始节点无法到达的节点")
     return starts[0]
@@ -184,14 +214,16 @@ def read_affixes(sample, names):
 
 
 def shop_exit(order, bought):
-    return 0 if bought >= order["quantity"] else "otherwise"
+    if bought >= order["quantity"] or order.get("policy") == "best_effort":
+        return 0
+    return "restart" if order.get("policy") == "required" else "otherwise"
 
 
 def evaluate(plan, sample, names):
     node_id = validate(plan, names)
     nodes = plan["nodes"]
     path = []
-    observations = sample if isinstance(sample, dict) and any(key in sample for key in JUDGMENTS) else {"affix": sample}
+    observations = sample if isinstance(sample, dict) and any(key in sample for key in JUDGMENTS | {"stages", "selected"}) else {"affix": sample}
     while True:
         node = nodes[node_id]
         step = {"node": node_id}
@@ -204,6 +236,16 @@ def evaluate(plan, sample, names):
                 step["target"] = ADVANCE_TARGETS[kind]
             port = "next"
             target = node["next"]
+        elif kind == "branch":
+            order = logic.dependencies(nodes, node["inputs"][0])
+            readings = {ref: logic.sample_value(nodes[ref], observations, names)
+                        for ref in order if nodes[ref]["kind"] == "condition"}
+            value, step["values"] = logic.compute(nodes, order, readings)
+            port = logic.port(value)
+            target = node[port]
+            if target is None:
+                step["exit"] = port
+                return {"result": "success", "decision": "restart", "path": path}
         elif kind == "shop":
             counts = observations.get("shop", {})
             # 防：商店样本按节点记录购买张数，不能用已有角色代替购买结果。
@@ -211,6 +253,9 @@ def evaluate(plan, sample, names):
                 return {"result": "uncertain", "message": f"缺少刷商店节点 {node_id} 的购买张数", "path": path}
             order = node["branches"][0]
             port = shop_exit(order, counts[node_id])
+            if port == "restart":
+                step["exit"] = port
+                return {"result": "success", "decision": "restart", "path": path}
             target = dict(exits(node))[port]
         else:
             # 防：不同阶段的样本不能互相证明目标未出现。

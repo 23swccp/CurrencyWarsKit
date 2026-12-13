@@ -1,5 +1,5 @@
 """节点式开局的桌面编辑器与流程预览。"""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from copy import deepcopy
 from html import escape
 import json
@@ -7,7 +7,7 @@ import logging
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import QEvent, QIODevice, QPointF, QRectF, QSaveFile, QSize, QTimer, Qt
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, QTimer, Qt, Signal
 from PySide6.QtGui import (QAction, QBrush, QColor, QContextMenuEvent, QFont, QFontMetricsF, QIcon, QKeySequence, QPainter, QPainterPath,
                            QPainterPathStroker, QPen, QPixmap, QShortcut)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog,
@@ -19,16 +19,20 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDial
                                QStyle, QToolButton, QVBoxLayout, QWidget)
 
 from affix_menu import AffixList
+from flow import logic
+from logic_editor import BLUE, settings, summary
 from flow.opening_rules import (ADVANCE_TARGETS, AFFIX_DIR, ENVIRONMENT_DIR, JUDGMENTS, LABELS, catalog, environment_catalog,
-                                evaluate, exits, layers, read_json, validate)
+                                SHOP_POLICIES, evaluate, exits, layers, read_json, shop_policy, validate)
 from game.equipment import ASSETS as EQUIPMENT_DIR, equipment_names
 from game.traits import roster
 from gui_style import DARK_STYLE
+from plan_library import PLAN_DIR, save_target, write_json
 from opening_completion import Completions, PreviewEnd, PreviewLine
 
 
 logger = logging.getLogger("cw.gui")
 WIDTH, HEADER, ROW = 400, 48, 42
+CONDITION_COLUMN, GATE_COLUMN = 430, 335
 WIRE = "#9ba6b7"
 ACTIVE = "#70cfaa"
 PENDING = "#edb76d"
@@ -44,9 +48,11 @@ CONDITION_CARD_STYLE = """
     QListWidget::item:hover { background: #3b4352; border-color: #a5b0c1; }
     QListWidget::item:selected { background: #403863; border: 2px solid #b6a5ff; }
 """
-JUDGMENTS_MENU = ("affix", "environment", "environment_select", "partner", "shop", "character_owned", "equipment_owned")
-NEXT_KINDS = (*JUDGMENTS_MENU, *ADVANCE_TARGETS, "keep", "restart")
+JUDGMENTS_MENU = ("affix", "environment_select", "partner", "shop", "character_owned", "equipment_owned")
+NEXT_KINDS = (*JUDGMENTS_MENU, "branch", *ADVANCE_TARGETS, "keep", "restart")
 NODE_DESCRIPTIONS = {
+    **{kind: "蓝色输出可拖到逻辑门或条件分支。选中蓝线可断开。" for kind in logic.DATA},
+    "branch": "连接一个蓝色布尔输入。无法判断未接线时自动重开。",
     "start": "沿连线开始筛选",
     **{kind: f"自动推进至 {target} 备战，再执行下一步" for kind, target in ADVANCE_TARGETS.items()},
     "affix": "检查首领信息页显示的开局词条",
@@ -139,11 +145,13 @@ def multi_conditions(choices, ok, summary, search=None):
 
 
 def card_size(node):
+    if node["kind"] in logic.DATA:
+        return (352 if node["kind"] == "condition" else 250), 80
     if node["kind"] == "start" or node["kind"] in ADVANCE_TARGETS:
         return 310, 68
     if node["kind"] in ("keep", "restart"):
         return 210, 68
-    return WIDTH, HEADER + ROW * len(exits(node)) + (30 if not node["branches"] else 0)
+    return WIDTH, HEADER + ROW * len(exits(node)) + (30 if node["kind"] in JUDGMENTS and not node["branches"] else 0)
 
 
 def button(layout, label, action):
@@ -151,6 +159,23 @@ def button(layout, label, action):
     widget.clicked.connect(action)
     layout.addWidget(widget)
     return widget
+
+
+def boolean_wire(source, end, target=None):
+    start = source.ports["value"].scenePos()
+    curve = QPainterPath(start)
+    if target is not None and end.x() <= start.x():
+        # 反向连线从卡片外侧折返。上下分离时利用两卡间的空隙。
+        a, b = source.sceneBoundingRect(), target.sceneBoundingRect()
+        top, bottom = max(a.top(), b.top()), min(a.bottom(), b.bottom())
+        y = (top + bottom) / 2 if top > bottom else max(a.bottom(), b.bottom()) + 26
+        curve.cubicTo(start + QPointF(38, 0), QPointF(start.x() + 38, y), QPointF(start.x(), y))
+        curve.lineTo(end.x(), y)
+        curve.cubicTo(QPointF(end.x() - 38, y), end - QPointF(38, 0), end)
+    else:
+        bend = min(100, abs(end.x() - start.x()) / 2)
+        curve.cubicTo(start + QPointF(bend, 0), end - QPointF(bend, 0), end)
+    return curve
 
 
 def wire(start, end, lower_edge, *, suggested=False):
@@ -236,6 +261,10 @@ class Port(QGraphicsEllipseItem):
         self.setBrush(QColor(CARD_BACKGROUND))
         self.setPen(QPen(QColor(WIRE if connected else PENDING), 2))
         self.setToolTip("拖到目标节点连接，或单击查看出口选项" if connected else "未连接：拖到目标节点，或单击查看出口选项")
+        if key == "value":
+            self.setPen(QPen(QColor(BLUE), 2))
+            self.setBrush(QColor(BLUE))
+            self.setToolTip("布尔输出 · 拖到逻辑门或条件分支，可连接多个目标")
         self.setCursor(Qt.CursorShape.CrossCursor)
 
 
@@ -337,7 +366,7 @@ class Edge(QGraphicsPathItem):
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
         self.setAcceptHoverEvents(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip("单击选择连线，右键或 Delete 断开")
+        self.setToolTip("拖到另一节点改接 · 单击选线 · 右键或 Delete 断开")
         self.update_pen()
 
     def shape(self):
@@ -347,7 +376,8 @@ class Edge(QGraphicsPathItem):
 
     def update_pen(self):
         highlighted = self.isSelected() or self.hovered
-        self.setPen(QPen(QColor(SELECTED if highlighted else ACTIVE if self.active else WIRE),
+        color = BLUE if isinstance(self.port, tuple) else WIRE
+        self.setPen(QPen(QColor(SELECTED if highlighted else ACTIVE if self.active else color),
                          3 if highlighted else 3 if self.active else 2))
 
     def paint(self, painter, option, widget=None):
@@ -398,14 +428,32 @@ class Card(QGraphicsRectItem):
                       QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges)
         self.setZValue(1)
         self.setToolTip(f"<span>节点 {escape(node_id)}</span>")
-        if node["kind"] != "start":
+        if self.kind in logic.INPUTS:
+            inlet = QGraphicsEllipseItem(-7, -7, 14, 14, self)
+            inlet.setPos(0, height / 2)
+            inlet.setBrush(QColor(BLUE))
+            inlet.setToolTip("布尔输入 · 拖入蓝色连线")
+        if node["kind"] != "start" and self.kind not in logic.DATA:
             inlet = QGraphicsEllipseItem(width / 2 - 5, -5, 10, 10, self)
             inlet.setBrush(QColor(WIRE))
             inlet.setPen(QPen(Qt.PenStyle.NoPen))
         marker = "»" if self.kind in ADVANCE_TARGETS else {"start": "●", "keep": "■", "restart": "↻"}.get(self.kind, "◇")
         self.text(marker, 15, 14, color=accent)
-        title = self.text(LABELS[node["kind"]], 37, 12, color="#f0f2f7")
+        heading = LABELS[node["kind"]]
+        if shop_policy(node):
+            heading += " · " + SHOP_POLICIES[shop_policy(node)]
+        title = self.text(heading, 37, 12, color="#f0f2f7")
         title.setFont(QFont("Microsoft YaHei", 12, QFont.Weight.DemiBold))
+        if self.kind in logic.DATA:
+            self.ports["value"] = Port(self, "value", height / 2, True)
+            content = summary(node, editor.equipment_names)
+            if self.kind != "condition":
+                content = (content + " · " if self.kind == "count" else "") + f"{len(node['inputs'])} 个输入"
+            item = self.text(QFontMetricsF(QFont("Microsoft YaHei", 10)).elidedText(
+                content, Qt.TextElideMode.ElideRight, width - 38), 15, 46, BLUE)
+            item.setToolTip(escape(content))
+        if self.kind == "branch":
+            self.text("已接条件" if node["inputs"] else "待接条件", width - 100, 15, BLUE)
         if node["kind"] in ("keep", "restart"):
             self.text("保留当前现场" if node["kind"] == "keep" else "放弃本局并重新开始", 37, 40, color="#bac2cf")
         if node["kind"] == "start":
@@ -420,7 +468,7 @@ class Card(QGraphicsRectItem):
                 if target is None:
                     AddNext(self, port, height / 2)
                 continue
-            y = HEADER + i * ROW + (30 if not node["branches"] else 0)
+            y = HEADER + i * ROW + (30 if self.kind in JUDGMENTS and not node["branches"] else 0)
             if isinstance(port, int):
                 branch = node["branches"][port]
                 label = editor.branch_label(node["kind"], branch)
@@ -435,7 +483,10 @@ class Card(QGraphicsRectItem):
                 if icon or displayed != text:
                     item.setToolTip(f"<span>{escape(label)}</span>")
             else:
-                self.text(fallback_label(self.kind), 15, y + 6)
+                label = logic.PORTS.get(port, fallback_label(self.kind))
+                if port == "unknown" and target is None:
+                    label += " · 默认重开"
+                self.text(label, 15, y + 6)
             self.ports[port] = Port(self, port, y + 15, target is not None)
             if target is None:
                 AddNext(self, port, y + 15)
@@ -457,6 +508,14 @@ class Card(QGraphicsRectItem):
         item.setPos(x, y)
         return item
 
+    def mouseDoubleClickEvent(self, event):
+        if self.kind in {"condition", "count"}:
+            editor, key = self.editor, self.node_id
+            QTimer.singleShot(0, editor, lambda: editor.edit_logic(key))
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
     def contextMenuEvent(self, event):
         self.editor.open_inspector(self.node_id)
         event.accept()
@@ -466,12 +525,16 @@ class Card(QGraphicsRectItem):
             self.editor.move_card(self)
         return super().itemChange(change, value)
 
+    def inlet(self, boolean):
+        offset = QPointF(0, self.rect().height() / 2) if boolean else QPointF(self.rect().width() / 2, 0)
+        return self.scenePos() + offset
+
 
 class Canvas(QGraphicsView):
     def __init__(self, editor):
         super().__init__(editor.scene)
         self.editor = editor
-        self.source = self.preview = None
+        self.source = self.preview = self.drag_edge = None
         self.drop_target = None
         self.panning = False
         self.suggestion_press = None
@@ -483,6 +546,10 @@ class Canvas(QGraphicsView):
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
 
     def event(self, event):
+        if (self.source is not None and event.type() == QEvent.Type.KeyPress
+                and event.key() == Qt.Key.Key_Escape):
+            self.finish_drag()
+            return True
         # Tab 的焦点切换先于 keyPressEvent，只在画布有建议时接管。
         if (event.type() == QEvent.Type.KeyPress and event.modifiers() == Qt.KeyboardModifier.NoModifier
                 and event.key() in (Qt.Key.Key_Tab, Qt.Key.Key_Escape) and self.editor.completions.lines):
@@ -523,6 +590,12 @@ class Canvas(QGraphicsView):
         self.editor.completions.clear()
         if event.button() != Qt.MouseButton.RightButton or self.item_at(event, Card) is None:
             self.editor.inspector.hide()
+        if isinstance(item, Edge) and event.button() == Qt.MouseButton.LeftButton:
+            self.drag_edge = item
+            key = "value" if isinstance(item.port, tuple) else item.port
+            self.source = self.editor.cards[item.source].ports[key]
+            self.press_point = event.position()
+            return
         port = self.item_at(event, Port)
         if port is not None and event.button() == Qt.MouseButton.LeftButton:
             self.source = port
@@ -553,9 +626,12 @@ class Canvas(QGraphicsView):
         if self.preview is None:
             if (event.position() - self.press_point).manhattanLength() < QApplication.startDragDistance():
                 return
-            self.preview = self.scene().addPath(QPainterPath(), QPen(QColor(ACTIVE), 3))
+            if self.drag_edge is not None:
+                self.drag_edge.setOpacity(0.2)
+            color = BLUE if self.source.key == "value" else ACTIVE
+            self.preview = self.scene().addPath(QPainterPath(), QPen(QColor(color), 3))
         target = self.item_at(event, Card)
-        if target is not None and (target.kind == "start" or target is self.source.parentItem()):
+        if self.drag_edge is not None and target is self.editor.cards[self.drag_edge.target]:
             target = None
         if target is not self.drop_target:
             if self.drop_target is not None:
@@ -563,10 +639,19 @@ class Canvas(QGraphicsView):
                 self.drop_target.update()
             self.drop_target = target
             if target is not None:
-                target.drop_highlight = True
+                # 防：拖线时只高亮实际可连接的节点，进入目标时校验一次。
+                port = self.drag_edge.port if self.drag_edge is not None else self.source.key
+                _, error = self.editor.connection(self.source.parentItem().node_id, port, target.node_id)
+                target.drop_highlight = error is None
                 target.update()
-        self.preview.setPath(wire(self.source.scenePos(), self.mapToScene(event.position().toPoint()),
-                                  self.source.parentItem().sceneBoundingRect().bottom()))
+        end = self.mapToScene(event.position().toPoint())
+        inlet = target if target is not None and target.drop_highlight else None
+        if inlet is not None:
+            end = inlet.inlet(self.source.key == "value")
+        if self.source.key == "value":
+            self.preview.setPath(boolean_wire(self.source.parentItem(), end, inlet))
+        else:
+            self.preview.setPath(wire(self.source.scenePos(), end, self.source.parentItem().sceneBoundingRect().bottom()))
 
     def mouseReleaseEvent(self, event):
         if self.suggestion_press is not None:
@@ -583,23 +668,36 @@ class Canvas(QGraphicsView):
                 self.editor.record_change()
             self.editor.expand_canvas()
             return
-        source, self.source = self.source, None
+        node_id, port = self.source.parentItem().node_id, self.source.key
+        edge, dragged = self.drag_edge, self.preview is not None
+        self.finish_drag()
+        if not dragged:
+            if edge is not None:
+                self.scene().clearSelection()
+                edge.setSelected(True)
+            else:
+                self.editor.port_menu(node_id, port, event.globalPosition().toPoint())
+            return
+        target = self.item_at(event, Card)
+        if edge is not None:
+            if target is not None and target.node_id != edge.target:
+                self.editor.connect_port(node_id, edge.port, target.node_id)
+        elif target is not None:
+            self.editor.connect_port(node_id, port, target.node_id)
+        else:
+            self.editor.port_menu(node_id, port, event.globalPosition().toPoint(),
+                                  self.mapToScene(event.position().toPoint()))
+
+    def finish_drag(self):
         if self.drop_target is not None:
             self.drop_target.drop_highlight = False
             self.drop_target.update()
             self.drop_target = None
-        node_id, port = source.parentItem().node_id, source.key
-        if self.preview is None:
-            self.editor.port_menu(node_id, port, event.globalPosition().toPoint())
-        else:
+        if self.preview is not None:
             self.scene().removeItem(self.preview)
-            self.preview = None
-            target = self.item_at(event, Card)
-            if target is not None:
-                self.editor.connect_port(node_id, port, target.node_id)
-            else:
-                self.editor.port_menu(node_id, port, event.globalPosition().toPoint(),
-                                      self.mapToScene(event.position().toPoint()))
+        if self.drag_edge is not None:
+            self.drag_edge.setOpacity(1)
+        self.source = self.preview = self.drag_edge = None
 
     def zoom(self, factor):
         current = self.transform().m11()
@@ -615,6 +713,11 @@ class Canvas(QGraphicsView):
 
 
 class Editor(QMainWindow):
+    plan_loaded = Signal(object)
+    plan_saved = Signal(object)
+    draft_changed = Signal()
+    draft_discarded = Signal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.host = parent
@@ -641,6 +744,7 @@ class Editor(QMainWindow):
         self.edges = {}
         self.trace = []
         self.pending = None
+        self.plan_dir = PLAN_DIR
         self.path = None
         self.dirty = False
         self.create_ui()
@@ -685,11 +789,28 @@ class Editor(QMainWindow):
         divider.setFixedSize(1, 18)
         divider.setStyleSheet("background: #3a404c;")
         bar.addWidget(divider)
+        quick = QPushButton("快速编辑")
+        quick.setObjectName("quickEdit")
+        quick.clicked.connect(self.quick_edit)
+        bar.addWidget(quick)
         add_node = QPushButton(tool_icon("add"), "节点")
         add_node.setObjectName("flatAction")
         add_node.setToolTip("添加节点（也可右键点击画布空白处）")
         add_node.clicked.connect(lambda: self.add_node_menu(add_node.mapToGlobal(add_node.rect().bottomLeft())))
         bar.addWidget(add_node)
+        condition = QPushButton(tool_icon("add"), "条件")
+        condition.setObjectName("flatAction")
+        condition.setToolTip("添加单个首领词条、投资环境、角色或装备条件，拖动蓝线接入分支")
+        condition.clicked.connect(lambda: self.add_node("condition"))
+        bar.addWidget(condition)
+        gates = QPushButton("逻辑门")
+        gates.setObjectName("flatAction")
+        menu = QMenu(gates)
+        for kind, label in logic.LABELS.items():
+            if kind in logic.INPUTS:
+                menu.addAction(label).triggered.connect(lambda checked=False, k=kind: self.add_node(k))
+        gates.setMenu(menu)
+        bar.addWidget(gates)
         arrange = QToolButton()
         arrange.setIcon(tool_icon("layout"))
         arrange.setIconSize(QSize(19, 19))
@@ -782,6 +903,7 @@ class Editor(QMainWindow):
         remove_condition.setToolTip("删除条件")
         remove_condition.setAccessibleName("删除条件")
         panel.addWidget(self.branch_controls)
+        self.logic_edit = button(panel, "编辑参数", lambda: self.edit_logic(self.selected()))
         self.run_environment_button = button(panel, "执行此环境选择", self.run_environment)
         self.run_partner_button = button(panel, "判断当前奇遇伙伴", self.run_partner)
         self.run_judge_button = button(panel, "判断当前角色或装备", self.run_judge)
@@ -798,9 +920,9 @@ class Editor(QMainWindow):
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         footer.addWidget(self.status, 1)
         self.status.setWordWrap(True)
-        self.hint = QLabel("右键空白处新建 · 右键节点编辑 · 拖动圆点连线")
+        self.hint = QLabel("拖圆点连线 · 拖线改接 · 右键新建或编辑")
         self.hint.setObjectName("canvasHint")
-        self.hint.setToolTip("从节点右侧圆点拖到目标节点即可连线，拖到空白处可新建节点")
+        self.hint.setToolTip("拖圆点到空白处新建节点。拖已有连线到新目标改接，按 Esc 取消")
         footer.addWidget(self.hint)
         self.reconnect_button = button(footer, "改接目标", self.reconnect_edge)
         self.insert_button = button(footer, "插入节点", self.insert_on_selected_edge)
@@ -843,6 +965,12 @@ class Editor(QMainWindow):
             QPushButton[primary="true"] { padding: 4px 10px; }
             #editorStatus { color: #b6bfcc; }
             #canvasHint { color: #9da8bb; font-size: 12px; }
+            #affixDetailArea, #environmentDetailArea {
+                background: #242933; border: 1px solid #485263; border-radius: 6px;
+            }
+            #affixDetailPanel, #environmentDetail { background: #242933; color: #e6e9ef; }
+            #affixDetailTitle { color: #b6a5ff; font-size: 16px; font-weight: 600; }
+            #affixDetailDescription { color: #e6e9ef; }
             #nodeTitle { font-size: 16px; font-weight: 600; }
             QFrame#inspector { background: #292e38; border: 1px solid #626b80; border-radius: 9px; }
             QFrame#nodeDetails { background: transparent; border: none; }
@@ -854,14 +982,53 @@ class Editor(QMainWindow):
         """)
 
     @property
+    def basic_equipment(self):
+        return {key: self.equipment_names[key] for key in BASIC_EQUIPMENT}
+
+    @property
     def nodes(self):
         return self.plan["nodes"]
 
-    def reset(self):
-        self.load_plan({"version": 1, "name": "新开局方案", "nodes": {
-            "start": {"kind": "start", "next": "affix"},
-            "affix": {"kind": "affix", "branches": [], "otherwise": None},
+    def example(self):
+        if not self.discard():
+            return
+        self.load_plan({"version": 1, "name": "跨阶段判断示例", "nodes": {
+            "start": {"kind": "start", "next": "branch"},
+            "boss": {"kind": "condition", "field": "affix", "target": "后台熄火"},
+            "skates": {"kind": "condition", "field": "equipment_owned", "target": "roller_skates", "stage": "1-2"},
+            "bailu": {"kind": "condition", "field": "character_owned", "target": "白露", "stage": "1-3", "quantity": 1},
+            "gate": {"kind": "and", "inputs": ["boss", "skates", "bailu"]},
+            "branch": {"kind": "branch", "inputs": ["gate"], "yes": None, "no": None, "unknown": None},
         }}, None)
+
+    @staticmethod
+    def blank_nodes():
+        return {"start": {"kind": "start", "next": None}}
+
+    def reset(self):
+        self.load_plan({"version": 1, "name": "新开局方案", "nodes": self.blank_nodes()}, None)
+
+    def quick_edit(self):
+        from quick_editor import QuickEditor
+
+        dialog = QuickEditor(self, history_content(self.plan)["nodes"])
+        accepted = dialog.exec()
+        dialog.deleteLater()
+        if not accepted:
+            return
+        plan = dialog.plan()
+        if dialog.create_new:
+            if not self.discard():
+                return
+            self.reset()
+        if plan == history_content(self.plan):
+            return
+        self.record_change()
+        self.plan = plan
+        self.name.setText(plan["name"])
+        self.place_cards()
+        self.changed()
+        self.fit()
 
     def load_plan(self, plan, path):
         self.plan, self.path = plan, path
@@ -875,10 +1042,12 @@ class Editor(QMainWindow):
         self.update_history()
         self.rebuild()
         self.fit()
+        self.plan_loaded.emit(path)
 
     def rename(self, name):
         self.plan["name"] = name
         self.dirty = self.plan != self.saved_plan
+        self.draft_changed.emit()
         self.update_history()
         self.check_ready()
 
@@ -896,6 +1065,7 @@ class Editor(QMainWindow):
             self.redo_states.clear()
         self.committed = deepcopy(self.plan)
         self.dirty = self.plan != self.saved_plan
+        self.draft_changed.emit()
         self.update_history()
 
     def restore(self, states, other):
@@ -912,6 +1082,7 @@ class Editor(QMainWindow):
         self.name.setText(self.plan["name"])
         self.trace, self.pending = [], None
         self.dirty = self.plan != self.saved_plan
+        self.draft_changed.emit()
         self.update_history()
         self.rebuild(selected if selected in self.nodes else None)
 
@@ -933,8 +1104,7 @@ class Editor(QMainWindow):
         self.completions.clear()
         self.scene.blockSignals(True)
         # 防：重建场景会销毁端口和拖线预览的 Qt 对象。
-        self.canvas.source = self.canvas.preview = None
-        self.canvas.drop_target = None
+        self.canvas.finish_drag()
         self.scene.clear()
         steps = {step["node"]: step for step in self.trace}
         self.cards = {node_id: Card(self, node_id, node, node["position"], node_id in steps, node_id == self.pending)
@@ -949,6 +1119,12 @@ class Editor(QMainWindow):
                     edge = Edge(self, source, port, target, active)
                     self.scene.addItem(edge)
                     self.edges[source, port] = target, edge
+        for target, node in self.nodes.items():
+            for source in logic.inputs(node):
+                port = ("value", target)
+                edge = Edge(self, source, port, target, False)
+                self.scene.addItem(edge)
+                self.edges[source, port] = target, edge
         self.update_edges()
         if selected is not None:
             self.cards[selected].setSelected(True)
@@ -960,8 +1136,12 @@ class Editor(QMainWindow):
     def update_edges(self, moved=None):
         for (source, port), (target, edge) in self.edges.items():
             if moved is None or moved in (source, target):
-                inlet = self.cards[target].scenePos() + QPointF(self.cards[target].rect().width() / 2, 0)
+                inlet = self.cards[target].inlet(isinstance(port, tuple))
                 card = self.cards[source]
+                if isinstance(port, tuple):
+                    end = self.cards[target]
+                    edge.setPath(boolean_wire(card, inlet, end))
+                    continue
                 edge.setPath(wire(card.ports[port].scenePos(), inlet, card.sceneBoundingRect().bottom()))
 
     def move_card(self, card):
@@ -975,6 +1155,21 @@ class Editor(QMainWindow):
         columns = defaultdict(int)
         heights = defaultdict(int)
         levels = layers(self.nodes)
+        # 条件从左向右汇入分支，执行线从上向下，避免蓝线藏在目标卡后面。
+        data = {key: level for key, level in levels.items() if self.nodes[key]["kind"] in logic.DATA}
+        left = 40
+        if data:
+            rows = defaultdict(int)
+            counts = Counter(data.values())
+            left = 40 + CONDITION_COLUMN + max(data.values()) * GATE_COLUMN
+            for key, level in data.items():
+                node = self.nodes[key]
+                if all_cards or "position" not in node:
+                    # 每列围绕首个分支的蓝色入口居中，串联多个逻辑门时保持水平。
+                    top = max(35, 215 - (counts[level] - 1) * 125 / 2)
+                    node["position"] = [40 if not level else 40 + CONDITION_COLUMN + (level-1) * GATE_COLUMN, top + rows[level]*125]
+                rows[level] += 1
+            levels = layers({k: {**n, "inputs": []} for k, n in self.nodes.items() if k not in data})
         for node_id, level in levels.items():
             heights[level] = max(heights[level], card_size(self.nodes[node_id])[1])
         offsets = [35]
@@ -983,7 +1178,7 @@ class Editor(QMainWindow):
         for node_id, level in levels.items():
             node = self.nodes[node_id]
             if all_cards or "position" not in node:
-                node["position"] = [40 + columns[level] * (WIDTH + 45), offsets[level]]
+                node["position"] = [left + columns[level] * (WIDTH + 45), offsets[level]]
             columns[level] += 1
 
     def arrange(self):
@@ -1020,7 +1215,8 @@ class Editor(QMainWindow):
     def branch_label(self, kind, branch):
         target = branch["target"]
         if kind == "shop":
-            return f"买够 {target} × {branch['quantity']}　最多刷新 {branch['refresh_limit']} 次"
+            label = "最多买" if branch.get("policy") == "best_effort" else "买够"
+            return f"{label} {target} × {branch['quantity']}　最多刷新 {branch['refresh_limit']} 次"
         if kind == "equipment_owned":
             target = self.equipment_names.get(target, target)
         return f"{MODE_LABELS[kind][branch['mode']]} {target}"
@@ -1044,7 +1240,11 @@ class Editor(QMainWindow):
         affix = node is not None and node["kind"] in JUDGMENTS
         if edge is not None:
             source = self.nodes[edge.source]
-            if isinstance(edge.port, int):
+            if isinstance(edge.port, tuple):
+                port = "布尔输出"
+            elif edge.port in logic.PORTS:
+                port = logic.PORTS[edge.port]
+            elif isinstance(edge.port, int):
                 branch = source["branches"][edge.port]
                 port = self.branch_label(source["kind"], branch)
             else:
@@ -1057,8 +1257,9 @@ class Editor(QMainWindow):
             self.inspector.hide()
         self.hint.setVisible(edge is None)
         self.disconnect_button.setVisible(edge is not None)
-        self.reconnect_button.setVisible(edge is not None)
-        self.insert_button.setVisible(edge is not None)
+        self.reconnect_button.setVisible(edge is not None and not isinstance(edge.port, tuple))
+        self.insert_button.setVisible(edge is not None and not isinstance(edge.port, tuple))
+        self.logic_edit.setVisible(node is not None and node["kind"] in {"condition", "count"})
         if edge is not None:
             for control in (self.reconnect_button, self.insert_button, self.disconnect_button):
                 control.setToolTip(escape(self.selection.text()))
@@ -1091,21 +1292,48 @@ class Editor(QMainWindow):
         self.record_change()
         self.rebuild(node_id)
 
-    def connect_port(self, node_id, port, target):
-        node = self.nodes[node_id]
-        previous = dict(exits(node))[port]
-        set_exit(node, port, target)
-        try:
-            # 仅校验本次连线涉及的约束，方案名称等错误可以留在编辑状态。
+    def connection(self, node_id, port, target):
+        # 在副本上校验拖动预览和最终连接，不改变当前画布。
+        changes = {}
+        if isinstance(port, tuple):
+            _, old_target = port
+            previous = deepcopy(self.nodes[old_target])
+            previous["inputs"].remove(node_id)
+            changes[old_target] = previous
+            if target is None:
+                return changes, None
+            port = "value"
+        key = target if port == "value" else node_id
+        node = deepcopy(self.nodes[key])
+        changes[key] = node
+        if port == "value":
+            if node["kind"] not in logic.INPUTS:
+                return None, "蓝线只能连接逻辑门或条件分支"
+            node["inputs"].append(node_id)
+        else:
+            if target is not None and self.nodes[target]["kind"] in logic.DATA:
+                return None, "执行线请接条件分支，蓝线用于逻辑计算"
             if target is not None and self.nodes[target]["kind"] == "start":
-                raise ValueError("开始节点不能接收连线")
-            layers(self.nodes)
+                return None, "开始节点不能接收连线"
+            set_exit(node, port, target)
+        nodes = {**self.nodes, **changes}
+        try:
+            if port == "value":
+                logic.check(key, node, nodes, self.icons, False)
+            layers(nodes)
         except ValueError as error:
-            set_exit(node, port, previous)
-            self.status.setText(str(error))
+            return None, str(error)
+        return changes, None
+
+    def connect_port(self, node_id, port, target):
+        changes, error = self.connection(node_id, port, target)
+        if error is not None:
+            self.status.setText(error)
             return
-        self.changed(node_id)
-        if target is not None:
+        self.nodes.update(changes)
+        boolean = port == "value" or isinstance(port, tuple)
+        self.changed(target if boolean and target is not None else node_id)
+        if not boolean and target is not None:
             self.completions.show(node_id)
 
     def disconnect_edge(self):
@@ -1141,9 +1369,27 @@ class Editor(QMainWindow):
         self.changed(key)
         self.canvas.ensureVisible(self.cards[key], 40, 40)
 
+    def edit_logic(self, key):
+        node = self.nodes[key]
+        result = settings(self, node["kind"], node)
+        if result is not None:
+            for field in ("quantity", "stage"):
+                node.pop(field, None)
+            node.update(result)
+            self.changed(key)
+
     def create_node(self, kind, position):
         key = uuid4().hex[:8]
         child = {"kind": kind, "position": [position.x(), position.y()]}
+        if kind in logic.INPUTS:
+            child["inputs"] = []
+        if kind == "branch":
+            child.update(yes=None, no=None, unknown=None)
+        if kind in {"condition", "count"}:
+            result = settings(self, kind)
+            if result is None:
+                return None
+            child.update(result)
         if kind in JUDGMENTS:
             child.update(branches=[], otherwise=None)
         elif kind in ADVANCE_TARGETS:
@@ -1153,21 +1399,56 @@ class Editor(QMainWindow):
 
     def add_node_menu(self, position, scene_position=None):
         menu = QMenu(self)
-        choices = {menu.addAction(LABELS[kind]): kind for kind in NEXT_KINDS}
+        group = menu.addMenu("条件与逻辑门")
+        choices = {group.addAction(label): kind for kind, label in logic.LABELS.items() if kind in logic.DATA}
+        choices.update({menu.addAction(LABELS[kind]): kind for kind in NEXT_KINDS})
         action = menu.exec(position)
         if action in choices:
-            if scene_position is None:
-                point = self.canvas.mapToScene(self.canvas.viewport().rect().center())
-                rectangle = QRectF(point.x(), point.y(), WIDTH + 20, HEADER + ROW + 20)
-                while any(rectangle.intersects(card.sceneBoundingRect()) for card in self.cards.values()):
-                    rectangle.translate(WIDTH + 45, 0)
-                scene_position = rectangle.topLeft()
-            key = self.create_node(choices[action], scene_position)
-            self.changed(key)
+            self.add_node(choices[action], scene_position)
+
+    def add_node(self, kind, scene_position=None):
+        place_logic = scene_position is None and kind in logic.DATA
+        if place_logic:
+            branch = next((card for card in self.cards.values() if card.kind == "branch"), None)
+            if branch is None:
+                branch = next(card for card in self.cards.values() if card.kind == "start")
+            width, height = card_size({"kind": kind})
+            x = branch.x() - GATE_COLUMN - (CONDITION_COLUMN if kind == "condition" else 0)
+            y = branch.sceneBoundingRect().center().y() - height / 2
+            rectangle = QRectF(x, y, width, height)
+            while any(rectangle.intersects(card.sceneBoundingRect()) for card in self.cards.values()):
+                rectangle.translate(0, 125)
+            scene_position = rectangle.topLeft()
+        elif scene_position is None:
+            point = self.canvas.mapToScene(self.canvas.viewport().rect().center())
+            rectangle = QRectF(point.x(), point.y(), WIDTH + 20, HEADER + ROW + 20)
+            while any(rectangle.intersects(card.sceneBoundingRect()) for card in self.cards.values()):
+                rectangle.translate(WIDTH + 45, 0)
+            scene_position = rectangle.topLeft()
+        key = self.create_node(kind, scene_position)
+        if key is None:
+            return
+        self.changed(key)
+        if place_logic:
+            visible = self.canvas.mapToScene(self.canvas.viewport().rect()).boundingRect()
+            if not visible.contains(self.cards[key].sceneBoundingRect()):
+                self.fit()
+        else:
             self.canvas.ensureVisible(self.cards[key], 40, 40)
 
     def port_menu(self, node_id, port, position, scene_position=None):
         node = self.nodes[node_id]
+        if port == "value":
+            menu = QMenu(self)
+            targets = {menu.addAction(f"{LABELS[n['kind']]} · {k}"): k for k, n in self.nodes.items()
+                       if k != node_id and n["kind"] in logic.INPUTS}
+            if not targets:
+                self.status.setText("请先添加逻辑门或条件分支，再拖动蓝线连接")
+                return
+            action = menu.exec(position)
+            if action in targets:
+                self.connect_port(node_id, port, targets[action])
+            return
         muted = muted_next_kinds(node["kind"], port)
         menu = NextMenu(self)
         add = {menu.add_target("新建 " + LABELS[kind], kind in muted): kind
@@ -1177,7 +1458,7 @@ class Editor(QMainWindow):
         links = {}
         for key, item in self.nodes.items():
             kind = item["kind"]
-            if key == node_id or kind == "start":
+            if key == node_id or kind == "start" or kind in logic.DATA:
                 continue
             skips_read = kind in JUDGMENTS and all(
                 target is not None and self.nodes[target]["kind"] == "restart" for _, target in exits(item))
@@ -1247,6 +1528,7 @@ class Editor(QMainWindow):
         detail_area.setFixedWidth(372)
         detail_area.setWidgetResizable(True)
         detail_panel = QWidget()
+        detail_panel.setObjectName("affixDetailPanel")
         detail_layout = QVBoxLayout(detail_panel)
         detail_title = QLabel()
         detail_title.setObjectName("affixDetailTitle")
@@ -1387,6 +1669,17 @@ class Editor(QMainWindow):
             mode.setCurrentIndex(mode.findData(current["mode"]))
         if kind == "shop":
             dialog.setWindowTitle("刷商店 · 当前备战")
+            policy = QComboBox()
+            policy.setObjectName("purchasePolicy")
+            for key, label in SHOP_POLICIES.items():
+                policy.addItem(label, key)
+            old_exit = self.nodes[node_id]["otherwise"]
+            if old_exit is not None:
+                policy.addItem("沿用未买够连线", "wired")
+                policy.setCurrentIndex(policy.findData("wired"))
+            elif current:
+                policy.setCurrentIndex(policy.findData(current.get("policy", "required")))
+            layout.addRow("购买方式", policy)
             quantity, limit = QSpinBox(), QSpinBox()
             quantity.setObjectName("quantity")
             limit.setObjectName("refreshLimit")
@@ -1397,7 +1690,17 @@ class Editor(QMainWindow):
             limit.setSpecialValueText("0 · 只看当前货架")
             layout.addRow("购买张数", quantity)
             layout.addRow("最多刷新", limit)
-            layout.addRow(QLabel("免费与付费刷新都计次。付费刷新会消耗金币。"))
+            hint = QLabel()
+            hint.setWordWrap(True)
+            def describe_policy():
+                text = {"required": "未买够就重开。", "best_effort": "未买够也继续下一步。",
+                        "wired": "未买够按原连线执行。"}[policy.currentData()]
+                if old_exit is not None and policy.currentData() != "wired":
+                    text += "将断开原未买够连线。"
+                hint.setText(text + "免费与付费刷新都计次，付费刷新会消耗金币。")
+            policy.currentIndexChanged.connect(describe_policy)
+            describe_policy()
+            layout.addRow(hint)
         else:
             layout.addRow("判断", mode)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -1412,7 +1715,7 @@ class Editor(QMainWindow):
             equipment = kind == "equipment_owned"
             if equipment:
                 dialog.resize(656, 452)
-                names = {key: self.equipment_names[key] for key in BASIC_EQUIPMENT}
+                names = self.basic_equipment
             else:
                 dialog.resize(420, 530 if kind == "shop" else 470)
                 names = {name: name for name in roster()[0]}
@@ -1499,6 +1802,13 @@ class Editor(QMainWindow):
                      "next": current["next"] if current else None}
             if kind == "shop":
                 value.update(quantity=quantity.value(), refresh_limit=limit.value())
+                if policy.currentData() != "wired":
+                    value["policy"] = policy.currentData()
+                    self.nodes[node_id]["otherwise"] = None
+                    # 切换旧方案的购买方式时只清理失去唯一连线的终点，自定义后续流程留在画布上。
+                    if (old_exit is not None and self.nodes[old_exit]["kind"] in {"keep", "restart"}
+                            and not any(dest == old_exit for n in self.nodes.values() for _, dest in exits(n))):
+                        del self.nodes[old_exit]
             if index is None:
                 branches.append(value)
             else:
@@ -1576,6 +1886,8 @@ class Editor(QMainWindow):
             return
         del self.nodes[node_id]
         for node in self.nodes.values():
+            if node_id in logic.inputs(node):
+                node["inputs"].remove(node_id)
             for port, target in exits(node):
                 if target == node_id:
                     set_exit(node, port, None)
@@ -1587,47 +1899,62 @@ class Editor(QMainWindow):
         choice = QMessageBox.question(self, "方案有改动", "要保存当前方案吗？",
                                       QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard |
                                       QMessageBox.StandardButton.Cancel)
-        return choice == QMessageBox.StandardButton.Discard or (choice == QMessageBox.StandardButton.Save and self.save())
+        if choice == QMessageBox.StandardButton.Discard:
+            self.draft_discarded.emit()
+            return True
+        return choice == QMessageBox.StandardButton.Save and self.save()
 
     def new(self):
         if self.discard():
             self.reset()
 
-    def open(self):
-        path, _ = QFileDialog.getOpenFileName(self, "打开开局方案", "", "开局方案 (*.json);;所有文件 (*)")
-        if not path or not self.discard():
-            return
+    def open(self, path):
         try:
             plan = read_json(path)
             validate(plan, self.icons, ready=False)
         except (OSError, ValueError) as error:
-            self.report_error("打开方案", error)
+            self.report_error(f"打开方案 {path.name}", error)
             return
-        self.load_plan(plan, Path(path))
+        unsaved = self.dirty
+        if not self.discard():
+            return
+        # 防：重开当前文件时，保存提示可能已把新内容写回同一路径。
+        if unsaved and path == self.path and not self.dirty:
+            plan = deepcopy(self.saved_plan)
+        self.load_plan(plan, path)
 
     def save(self, *, save_as=False):
         self.record_change()
         path = self.path
-        if path is None or save_as:
-            name, _ = QFileDialog.getSaveFileName(self, "保存开局方案", str(path or ""), "开局方案 (*.json)")
-            if not name:
-                return False
-            path = Path(name)
-            if not path.suffix:
-                path = path.with_suffix(".json")
         try:
             validate(self.plan, self.icons, ready=False)
-            file = QSaveFile(str(path))
-            data = (json.dumps(self.plan, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-            # 防：写入失败时保留原方案，且草稿仍标为未保存。
-            if not file.open(QIODevice.OpenModeFlag.WriteOnly) or file.write(data) != len(data) or not file.commit():
-                raise OSError(f"{path}: {file.errorString()}")
+            if path is None or save_as:
+                self.plan_dir.mkdir(exist_ok=True)
+                target = save_target(self.plan_dir, self.plan["name"])
+                if save_as or target is None or target.exists():
+                    name, _ = QFileDialog.getSaveFileName(
+                        self, "保存开局方案", str(target or self.plan_dir), "开局方案 (*.json)")
+                    if not name:
+                        return False
+                    path = Path(name)
+                    if not path.suffix:
+                        path = path.with_suffix(".json")
+                        # 防：对话框返回无后缀路径时，补全后的同名 JSON 尚未确认覆盖。
+                        if path.exists() and QMessageBox.question(
+                                self, "另存为", f"要覆盖已有的 {path.name} 吗？",
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                            return False
+                else:
+                    path = target
+            write_json(path, self.plan)
         except (OSError, ValueError) as error:
             self.report_error("保存方案", error)
             return False
         self.path, self.dirty = path, False
         self.saved_plan = deepcopy(self.plan)
         self.status.setText(f"已保存 {path.name}")
+        self.plan_saved.emit(path)
         return True
 
     def report_error(self, operation, error):
@@ -1638,20 +1965,23 @@ class Editor(QMainWindow):
         dialog.exec()
 
     def preview_dialog(self):
+        self.show_preview(self.plan, self)
+
+    def show_preview(self, plan, parent):
         from opening_preview import render_plan, route_view
 
-        dialog = QDialog(self)
+        dialog = QDialog(parent)
         dialog.setWindowTitle("方案预览")
         layout = QVBoxLayout(dialog)
         view = QTextBrowser()
         view.setObjectName("allSteps")
         view.setOpenLinks(False)
         view.setStyleSheet("QTextBrowser { background: #20242c; color: #e3e7ef; padding: 12px; border: none; }")
-        view.setHtml(render_plan(self.plan, self.icons, self.branch_label))
+        view.setHtml(render_plan(plan, self.icons, self.branch_label))
         tabs = QTabWidget()
         tabs.setStyleSheet("QTabWidget::pane { border: 0; } QTabBar::tab { background: #303643; padding: 9px 20px; }"
                            "QTabBar::tab:selected { background: #514878; color: white; }")
-        tabs.addTab(route_view(self.plan, self.icons, self.branch_label), "模拟路线")
+        tabs.addTab(route_view(plan, self.icons, self.branch_label), "模拟路线")
         tabs.addTab(view, "全部步骤")
         layout.addWidget(tabs)
         close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)

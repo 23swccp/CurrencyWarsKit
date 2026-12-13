@@ -80,6 +80,7 @@ def main():
     opening.add_argument("--sample", help="词条识别样本 JSON 文件")
     opening_run = commands.add_parser("opening-run", help="运行节点式开局方案")
     opening_run.add_argument("plan", help="方案 JSON 文件")
+    opening_run.add_argument("--then", action="append", default=[], help="重开后轮换的方案，可重复添加")
     opening_read = commands.add_parser("opening-read", help="离线读取首领截图中的奇遇伙伴")
     opening_read.add_argument("image", help="1920×1080 首领信息截图")
     partner = commands.add_parser("opening-partner", help="按条件只读判断当前首领信息页的伙伴")
@@ -212,8 +213,13 @@ def main():
         from flow.opening_rules import catalog, read_json, validate
         # 防：方案文件来自命令行，执行前校验结构与出口。
         try:
-            args.opening_plan = read_json(args.plan)
-            validate(args.opening_plan, {entry["name"] for entry in catalog()})
+            names = {entry["name"] for entry in catalog()}
+            plans = []
+            for path in [args.plan, *args.then]:
+                current = read_json(path)
+                validate(current, names)
+                plans.append(current)
+            args.opening_plan = plans if args.then else plans[0]
         except (OSError, ValueError) as error:
             opening_run.error(f"方案无效：{error}")
     if args.command in ("opening-partner", "opening-affix", "opening-judge"):

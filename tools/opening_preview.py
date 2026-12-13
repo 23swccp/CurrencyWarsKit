@@ -3,7 +3,10 @@ from html import escape
 
 from PySide6.QtWidgets import QTextBrowser
 
-from flow.opening_rules import ADVANCE_TARGETS, JUDGMENTS, LABELS, exits, layers, normalize, validate
+from flow import logic
+from flow.logic_run import blocked
+from logic_editor import summary
+from flow.opening_rules import ADVANCE_TARGETS, JUDGMENTS, LABELS, exits, layers, normalize, shop_policy, validate
 
 
 BOARD_ACTIONS = {*ADVANCE_TARGETS, "shop", "character_owned", "equipment_owned", "restart"}
@@ -32,10 +35,30 @@ def confirm_environment(name):
 
 def purchase(order):
     text = f"程序会先查看当前货架，购买「{order['target']}」，本次买够 {order['quantity']} 张就停止。"
+    if order.get("policy") == "required":
+        text += "必须买够，未买够就重开。"
+    elif order.get("policy") == "best_effort":
+        text += "尽量购买，即使一张也没买到也继续下一步。"
     limit = order["refresh_limit"]
     if limit == 0:
         return text + "只看当前货架，不刷新。"
     return text + f"未买够时最多刷新 {limit} 次，免费和付费刷新都计次，付费刷新会消耗金币。"
+
+
+def logic_lines(nodes, node, branch_label):
+    equipment = getattr(getattr(branch_label, "__self__", None), "equipment_names", {})
+    lines = {}
+    numbers = {}
+    if node["inputs"]:
+        for ref in logic.dependencies(nodes, node["inputs"][0]):
+            source = nodes[ref]
+            text = summary(source, equipment)
+            numbers[ref] = str(len(lines) + 1)
+            refs = [numbers[k] for k in logic.inputs(source)]
+            if source["kind"] in logic.INPUTS:
+                text += " ← " + ("、".join(refs) or "缺少输入")
+            lines[ref] = f"{len(lines)+1}. {text}"
+    return lines
 
 
 def render_plan(plan, names, branch_label):
@@ -92,7 +115,10 @@ def render_plan(plan, names, branch_label):
             page = "投资环境页" if kind in {"environment", "environment_select"} else "首领信息页"
             line(f"　↳ 走这条路线时，程序会停在{page}，不选择投资环境。", "#70cfaa")
 
-    line("按顺序检查条件，只执行第一条命中的分支。", "#a7b2c4")
+    if any(nodes[k]["kind"] == "branch" for k in actions):
+        line("条件分支按蓝线连接的计算结果选择出口。无法判断且未连线时默认重开。", "#a7b2c4")
+    if any("branches" in nodes[k] for k in actions):
+        line("同一节点内按顺序检查条件，只执行第一条命中的分支。", "#a7b2c4")
     retry = set()
     for key, number in steps.items():
         node = nodes[key]
@@ -104,6 +130,17 @@ def render_plan(plan, names, branch_label):
         if kind in ADVANCE_TARGETS:
             line(ADVANCE + CHOICES, "#a7b2c4")
             route(f"到达 {ADVANCE_TARGETS[kind]} 备战后", node["next"])
+            continue
+        if kind == "branch":
+            formulas = logic_lines(nodes, node, branch_label)
+            seen.update(formulas)
+            for text in formulas.values():
+                line(text, "#73cbe6")
+            for port, target in exits(node):
+                if port == "unknown" and target is None:
+                    line("无法判断 → 默认重开")
+                else:
+                    route(logic.PORTS[port], target)
             continue
         if not node["branches"]:
             line("尚未添加条件", "#edb76d")
@@ -117,7 +154,8 @@ def render_plan(plan, names, branch_label):
                 order = node["branches"][0]
                 line(purchase(order))
                 route(branch_label(kind, order), order["next"])
-            route("未买够", node["otherwise"])
+            if not shop_policy(node):
+                route("未买够", node["otherwise"])
             continue
         if kind == "environment":
             line("程序只读取三个候选并判断条件，不点击卡片。")
@@ -166,8 +204,9 @@ def route_html(plan, names, branch_label, choices):
     page = "首领信息页"
     stage = None
     reason = None
-    while key is not None:
-        node = nodes[key]
+    restart = False
+    while key is not None or restart:
+        node = {"kind": "restart"} if restart else nodes[key]
         kind = node["kind"]
         targets = exits(node)
         if skips_to_restart(node, nodes):
@@ -188,6 +227,73 @@ def route_html(plan, names, branch_label, choices):
         if kind == "start":
             card("开始", "进入首领信息页")
             key = node["next"]
+        elif kind == "branch":
+            formulas = logic_lines(nodes, node, branch_label)
+            if not formulas:
+                card("缺少条件", "将蓝色输出接到条件分支。", "#edb76d")
+                break
+            order = list(formulas)
+            if any(len(logic.inputs(nodes[k])) < logic.minimum_inputs(nodes[k]["kind"])
+                   for k in order if nodes[k]["kind"] in logic.INPUTS):
+                card("逻辑门缺少输入", "请补全蓝色连线。", "#edb76d")
+                break
+            readings = {}
+            for ref in order:
+                source = nodes[ref]
+                if source["kind"] == "condition" and source["field"] in {"affix", "partner"}:
+                    readings[ref] = choices.get(ref)
+            actions = []
+            while True:
+                result, values = logic.compute(nodes, order, readings)
+                pending = logic.pending(nodes, order, values, readings)
+                if not pending or result is not None:
+                    break
+                # 每次只取当前页面可读的条件；本次补齐数据或前进一个阶段。
+                available = [ref for ref in pending if
+                             (nodes[ref]["field"] == "environment" and page != "首领信息页") or
+                             (stage and (nodes[ref]["field"] == "selected" or
+                              nodes[ref]["field"] in logic.BOARD and
+                              nodes[ref].get("stage", "current") in ("current", *logic.STAGES[:logic.STAGES.index(stage)+1])))]
+                if available:
+                    readings.update({ref: choices.get(ref) for ref in available})
+                    continue
+                if any(nodes[k]["field"] == "environment" for k in pending):
+                    goal = "环境"
+                elif stage is None:
+                    goal = "备战"
+                else:
+                    goal = min(nodes[k]["stage"] for k in pending)
+                if blocked(nodes, node, goal):
+                    actions.append(("保留执行顺序", "继续推进将越过显式操作，走无法判断出口。"))
+                    break
+                if goal == "环境":
+                    page, reason = "投资环境页", "environment"
+                    actions.append(("读取投资环境", "只读取候选，不点击卡片。"))
+                elif goal == "备战":
+                    actions.append(("自动选择投资环境", default_environment(reason, False) + ENTRY))
+                    stage, page = "1-1", "1-1 备战"
+                else:
+                    actions.append((f"自动推进至 {goal}", ADVANCE + CHOICES))
+                    stage, page = goal, f"{goal} 备战"
+            rows_text = []
+            for ref, text in formulas.items():
+                label = logic.PORTS[logic.port(values[ref])]
+                if nodes[ref]["kind"] == "condition":
+                    links.append((ref, {None: True, True: False, False: None}[choices.get(ref)]))
+                    label = logic.PORTS[logic.port(choices.get(ref))]
+                    label = f'<a href="route:{len(links)-1}" style="color:#73cbe6">〔{label}〕</a>'
+                rows_text.append(f"{escape(text)}　{label}")
+            card("条件分支", "点击蓝色状态切换模拟值。能确定结果时不再推进。",
+                 branches='<p style="line-height:150%">' + "<br>".join(rows_text) + "</p>")
+            for title, description in actions:
+                card(title, description, "#73cbe6")
+            port = logic.port(result)
+            key = node[port]
+            restart = port == "unknown" and key is None
+            card(logic.PORTS[port], "默认重开" if restart else
+                 "未连接" if key is None else f"继续执行「{LABELS[nodes[key]['kind']]}」")
+            if restart:
+                continue
         elif kind in ADVANCE_TARGETS:
             target = ADVANCE_TARGETS[kind]
             if stage > target:
@@ -215,12 +321,18 @@ def route_html(plan, names, branch_label, choices):
                 break
             selected = choices.get(key, 0)
             lines = []
+            if shop_policy(node) == "required":
+                targets.append(("restart", None))
             for port, dest in targets:
-                if port == "otherwise":
+                if port == "restart":
+                    label = "未买够"
+                elif port == "otherwise":
                     label = {"shop": "未买够", "environment_select": "刷新用尽仍未命中"}.get(kind, "其他情况")
                 else:
                     label = branch_label(kind, node["branches"][port])
                 destination = LABELS[nodes[dest]["kind"]] if dest is not None else "未连接"
+                if port == "restart":
+                    destination = "重开"
                 color, marker = ("#d2c6ff", "●") if port == selected else ("#b2bed0", "○")
                 links.append((key, port))
                 lines.append(f'<a href="route:{len(links)-1}" style="color:{color}; text-decoration:none">'
@@ -239,6 +351,9 @@ def route_html(plan, names, branch_label, choices):
                 card("确认投资环境", confirm_environment(name), "#73cbe6")
                 stage = "1-1"
                 page = "1-1 备战"
+            if selected == "restart":
+                restart = True
+                continue
             key = dict(targets)[selected]
         if key is None:
             card("未连接", "请在画布上为该出口添加下一步", "#edb76d")
@@ -255,7 +370,7 @@ def route_view(plan, names, branch_label):
     def draw():
         html, links = route_html(plan, names, branch_label, choices)
         view.setHtml(f'<h3>{escape(plan["name"].strip() or "未命名方案")}</h3>'
-                     '<span style="color:#b2bed0">默认展示第一条分支，点击其他分支切换路线。仅模拟，不操作游戏。</span>' + html)
+                     '<span style="color:#b2bed0">点击分支或蓝色条件值模拟路线。仅预览，不操作游戏。</span>' + html)
         return links
 
     current = draw()

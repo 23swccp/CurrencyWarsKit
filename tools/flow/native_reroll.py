@@ -13,7 +13,7 @@ from flow.auto_lineup import fill
 import service_log
 
 
-def affix_decision(expression, found):
+def affix_decision(expression, found, *, complete):
     required, excluded = [], []
     for token in expression.split():
         negative = token.startswith(("!", "！"))
@@ -22,11 +22,13 @@ def affix_decision(expression, found):
     for pattern in excluded:
         if any(pattern.search(normalize(name)) for name in found):
             return "restart", f"命中排除词条：{pattern.pattern}"
-    # 防：首领页 OCR 尚不能确认所有词条均已读全。
+    # 防：只有读全本帧词条，才能把未命中判为缺席。
     for pattern in required:
         if not any(pattern.search(normalize(name)) for name in found):
+            if complete:
+                return "restart", f"未命中要求的词条：{pattern.pattern}"
             return "uncertain", f"要求的词条待确认：{pattern.pattern}"
-    if excluded:
+    if excluded and not complete:
         return "uncertain", "排除词条是否缺席待确认"
     return "advance", ""
 
@@ -76,7 +78,7 @@ def reroll(session, options):
             boss = navigator.read_affixes([])
             if boss["result"] != "success":
                 return {**boss, "attempt": attempt}
-            decision, message = affix_decision(options["affix"], boss["affixes"])
+            decision, message = affix_decision(options["affix"], boss["affixes"], complete=boss["affix_complete"])
             if decision == "uncertain":
                 return {**boss, "result": decision, "attempt": attempt, "message": message}
             if decision == "restart":

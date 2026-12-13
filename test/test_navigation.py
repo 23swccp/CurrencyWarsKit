@@ -462,11 +462,33 @@ class NavigationTests(unittest.TestCase):
 
     def test_affixes_wait_for_delayed_animation(self):
         nav = self.navigator([])
-        nav.texts.side_effect = [["本场对局首领"], ["敌人难度89"], ["本场对局首领"], ["追忆时耗"]]
-        with patch("flow.navigation.sleep") as sleep, patch("flow.navigation.monotonic", side_effect=[0, 1]):
-            result = nav.read_affixes([])
-        self.assertEqual(result["affixes"], ["追忆时耗"])
-        sleep.assert_called_once_with(0.3)
+        rows = ["侵蚀·随从强化", "软弱无力", "笑面可惩", "能量逃逸"]
+        nav.texts.side_effect = [["本场对局首领"], rows[:3], ["本场对局首领"], rows]
+        with patch("flow.navigation.sleep") as sleep, patch("flow.navigation.monotonic", return_value=0):
+            result = nav.read_affixes([{"mode": "absent", "target": "后台熄火"}])
+        self.assertTrue(result["affix_complete"])
+        self.assertEqual(result["branch"], 0)
+        self.assertEqual(result["affixes"], sorted(rows))
+        sleep.assert_called_once_with(0.8)
+
+    def test_four_rows_must_resolve_to_four_distinct_names(self):
+        for last in ["无法辨认", "软弱无力", "哈能量逃逸"]:
+            with self.subTest(last=last), patch("flow.navigation.sleep"):
+                nav = self.navigator([])
+                nav.texts.side_effect = [["本场对局首领"], ["侵蚀·随从强化", "软弱无力", "笑面可惩", last]] * 3
+                result = nav.read_affixes([{"mode": "absent", "target": "后台熄火"}])
+                self.assertFalse(result["affix_complete"])
+                self.assertEqual(result["result"], "uncertain")
+
+    def test_extra_row_at_deadline_cannot_prove_absence(self):
+        nav = self.navigator([])
+        rows = ["侵蚀·随从强化", "软弱无力", "笑面可惩", "能量逃逸", "正当防卫"]
+        nav.texts.side_effect = [["本场对局首领"], rows]
+        with patch("flow.navigation.monotonic", side_effect=[0, 8]):
+            result = nav.read_affixes([{"mode": "absent", "target": "后台熄火"}])
+        self.assertEqual(result["result"], "uncertain")
+        self.assertIn("首领词条未完整识别：后台熄火", result["message"])
+        self.assertEqual(nav.capture_image.call_count, 1)
 
     def test_saved_boss_frame_reads_affixes_with_real_ocr(self):
         from flow.native_reroll import affix_decision
@@ -482,9 +504,11 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(result["result"], "success")
         self.assertEqual(set(result["affixes"]),
                          {"侵蚀·第三位面强化", "冷冻冬眠", "正当防卫", "永久创伤"})
-        self.assertEqual(affix_decision("正当防卫", result["affixes"])[0], "advance")
-        self.assertEqual(affix_decision("!正当防卫", result["affixes"])[0], "restart")
-        self.assertEqual(affix_decision("!后台熄火", result["affixes"])[0], "uncertain")
+        self.assertTrue(result["affix_complete"])
+        self.assertEqual(affix_decision("正当防卫", result["affixes"], complete=True)[0], "advance")
+        self.assertEqual(affix_decision("!正当防卫", result["affixes"], complete=True)[0], "restart")
+        self.assertEqual(affix_decision("!后台熄火", result["affixes"], complete=True)[0], "advance")
+        self.assertEqual(affix_decision("后台熄火", result["affixes"], complete=True)[0], "restart")
 
     def test_environment_priority_uses_target_order_and_rechecks_card(self):
         nav = self.navigator([])
@@ -544,6 +568,7 @@ class NavigationTests(unittest.TestCase):
         nav.choose_environment = Mock(return_value={"result": "uncertain"})
         result = nav.run(targets=["目标"])
         nav.refresh_environment.assert_called_once_with(1)
+        self.assertEqual(result["observed_candidates"], ["目标", "其他", "第三项"])
         nav.choose_environment.assert_called_once_with(1, expected="目标")
         self.assertEqual(result["target"], "目标")
 

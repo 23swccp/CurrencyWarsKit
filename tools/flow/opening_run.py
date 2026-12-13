@@ -1,15 +1,18 @@
 """从首页执行节点式开局方案。"""
 
+import logging
+from time import sleep
+
 from flow.auto_advance import run as advance
 from flow.auto_shop import run as shop
 from flow.auto_choice import resolve
 from flow.checkpoint import checkpoint
 from flow.navigation import Navigator, observe_entry
 from flow.opening_live import judge
-from flow.opening_rules import shop_exit, ADVANCE_TARGETS, normalize
+from flow.logic_run import Observations
+from flow.opening_rules import shop_exit, exits, ADVANCE_TARGETS, normalize
 from flow.withdraw import withdraw
 import service_log
-from time import sleep
 
 
 def branch_for_names(branches, names):
@@ -20,7 +23,7 @@ def branch_for_names(branches, names):
     return "otherwise"
 
 
-def advance_to(session, scene, target):
+def advance_to(session, scene, target, remember=None):
     destination = tuple(map(int, target.split("-")))
     previous = session.synthesize_equipment
     # 防：刷开局时自动合成会消耗后续装备条件需要的基础装备。
@@ -31,6 +34,10 @@ def advance_to(session, scene, target):
             scene = resolve(session, scene, stop_at_entry=True)
             if scene["result"] != "success":
                 return scene
+            if remember is not None:
+                scene = remember(scene)
+                if scene["result"] != "success":
+                    return scene
             decision, message = checkpoint(scene, destination, 0)
             if decision == "success":
                 return scene
@@ -73,13 +80,18 @@ def shop_step(session, order, step):
 
 
 def run(session, plan):
-    nodes = plan["nodes"]
-    start = next(key for key, node in nodes.items() if node["kind"] == "start")
+    plans = plan if isinstance(plan, list) else [plan]
     attempt = 0
     path = []
     while not session.stopping:
+        active = plans[attempt % len(plans)]
+        nodes = active["nodes"]
+        start = next(key for key, node in nodes.items() if node["kind"] == "start")
         attempt += 1
         path = [{"node": start, "exit": "next"}]
+        if len(plans) > 1:
+            path[0]["plan"] = active["name"]
+            service_log.event("opening_rotation", attempt=attempt, plan=active["name"])
         navigator = Navigator(session, preserve_on_timeout=True)
         initial = navigator.opening_start_page()
         # 防：首页识别期间停止服务，不再启动导航。
@@ -99,18 +111,31 @@ def run(session, plan):
             return {**scene, "attempt": attempt, "path": path}
         if scene["result"] != "success" or scene["screen"] != "首领信息":
             return {**scene, "result": "uncertain", "attempt": attempt, "path": path}
+        facts = Observations(nodes, session)
+        failure = facts.boss(navigator)
+        if failure is not None:
+            return {**failure, "attempt": attempt, "path": path}
         node_id = nodes[start]["next"]
         forced_restart = False
 
         def environment():
-            return navigator.run()
+            result = navigator.run()
+            if result["result"] == "success" and any(
+                    n["field"] == "environment" for n in facts.conditions.values()):
+                facts.record("environment", [item["texts"][0] for item in result["options"]], True)
+            return result
 
         def after_selection(selected):
             if selected["result"] == "failed":
                 return selected
             if not selected.get("input_sent") or ("pipeline" in selected and not selected["pipeline"]["succeeded"]):
                 return {**selected, "result": "uncertain"}
-            return observe_entry(session, navigator)
+            entry = observe_entry(session, navigator)
+            if entry["result"] == "success":
+                if "target" in selected:
+                    facts.record("selected", [selected["target"]], True)
+                entry = facts.remember(entry)
+            return entry
 
         def board(current):
             if current["screen"] == "首领信息":
@@ -127,10 +152,26 @@ def run(session, plan):
             kind = node["kind"]
             if not forced_restart:
                 path.append({"node": node_id})
+            if kind == "branch":
+                step = path[-1]
+                scene, port = facts.decide(node, scene, step, environment, board, advance_to)
+                if session.stopping:
+                    break
+                if scene["result"] != "success":
+                    return {**scene, "attempt": attempt, "path": path}
+                step["exit"] = port
+                if port == "unknown":
+                    service_log.event("logic_unknown", level=logging.WARNING, attempt=attempt, node=node_id,
+                                      reason=step.get("reason", "条件证据不足"), values=step["values"])
+                if node[port] is None:
+                    forced_restart = True
+                else:
+                    node_id = node[port]
+                continue
             if kind in ADVANCE_TARGETS:
                 target = ADVANCE_TARGETS[kind]
                 path[-1]["target"] = target
-                scene = advance_to(session, board(scene), target)
+                scene = advance_to(session, board(scene), target, facts.remember)
                 if scene["result"] != "success":
                     return {**scene, "attempt": attempt, "path": path}
                 path[-1]["exit"] = "next"
@@ -162,7 +203,7 @@ def run(session, plan):
                     return {**outcome, "attempt": attempt, "path": path}
                 service_log.event("opening_restart", attempt=attempt, node=node_id, path=path)
                 break
-            destinations = [branch["next"] for branch in node["branches"]] + [node["otherwise"]]
+            destinations = [target for _, target in exits(node)]
             if all(nodes[target]["kind"] == "restart" for target in destinations):
                 path[-1]["exit"] = "same_restart"
                 forced_restart = True
@@ -195,6 +236,11 @@ def run(session, plan):
                     return {"result": "failed", "message": "服务正在停止", "attempt": attempt, "path": path}
                 if kind == "environment_select":
                     result = navigator.run(targets=[branch["target"] for branch in node["branches"]])
+                    # 选择器读到的三张卡片包含刷新后的最终候选。
+                    if "observed_candidates" in result:
+                        candidates = result["observed_candidates"]
+                        facts.record("environment", candidates, True)
+                        scene = {**scene, "options": [{"texts": [name]} for name in candidates]}
                     if result.get("reason") == "no_match":
                         result = {**result, "result": "success", "branch": "otherwise"}
                     elif result["result"] == "failed":
@@ -272,6 +318,9 @@ def run(session, plan):
                 return {**result, "attempt": attempt, "path": path}
             port = result["branch"]
             path[-1]["exit"] = port
+            if port == "restart":
+                forced_restart = True
+                continue
             node_id = node["otherwise"] if port == "otherwise" else node["branches"][port]["next"]
         if session.stopping:
             break

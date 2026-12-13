@@ -6,7 +6,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPathStroker, QPen
 from PySide6.QtWidgets import QGraphicsPathItem, QGraphicsRectItem
 
-from flow.opening_rules import JUDGMENTS, LABELS, exits, layers
+from flow.opening_rules import JUDGMENTS, LABELS, exits, layers, shop_policy
 
 
 class Suggestion(NamedTuple):
@@ -17,7 +17,7 @@ class Suggestion(NamedTuple):
 
 def suggest(nodes, source, muted):
     node = nodes[source]
-    if node["kind"] not in JUDGMENTS or not node["branches"]:
+    if node["kind"] not in JUDGMENTS or not node["branches"] or shop_policy(node):
         return {}
     groups = {}
     for branch in node["branches"]:

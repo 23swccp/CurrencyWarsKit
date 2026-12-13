@@ -55,6 +55,46 @@ class OpeningRunTests(unittest.TestCase):
             nav.run.assert_called_with(option=1)
             session.refresh_shop.assert_not_called()
 
+    def test_shop_policies_on_insufficient_gold_and_refresh_limit(self):
+        from test.test_auto_shop import board as bench, market
+        state = {**board("1-1"), **bench()}
+        for policy in ("required", "best_effort"):
+            for shelf in ({**market("白露"), "gold": 0}, market()):
+                data = plan("shop")
+                node = data["nodes"]["judge"]
+                node["otherwise"] = None
+                node["branches"][0].update(target="白露", quantity=10, refresh_limit=0, policy=policy)
+                session, nav = Mock(stopping=False), navigator(0)
+                session.observe.return_value = state
+                session.shop.side_effect = [shelf, state]
+                with patch("flow.opening_run.Navigator", return_value=nav), patch(
+                        "flow.opening_run.withdraw", return_value=dict(result="failed", message="测试结束")) as withdraw:
+                    result = run(session, data)
+                session.buy_character.assert_not_called()
+                session.refresh_shop.assert_not_called()
+                if policy == "required":
+                    withdraw.assert_called_once()
+                else:
+                    withdraw.assert_not_called()
+                    self.assertEqual(result["decision"], "keep")
+                    self.assertEqual(result["path"][1]["bought"], 0)
+
+    def test_required_restarts_until_sufficient_then_keeps(self):
+        from test.test_auto_shop import board as bench, market
+        state = {**board("1-1"), **bench()}
+        data = plan("shop")
+        data["nodes"]["judge"]["otherwise"] = None
+        data["nodes"]["judge"]["branches"][0].update(target="白露", quantity=1, refresh_limit=0, policy="required")
+        session = Mock(stopping=False)
+        session.observe.return_value = state
+        session.shop.side_effect = [market(), state, market("白露"), state]
+        session.buy_character.return_value = {"result": "success", "evidence": {}}
+        with patch("flow.opening_run.Navigator", side_effect=[navigator(0), navigator(0)]), patch(
+                "flow.opening_run.withdraw", return_value={"result": "success"}) as withdraw:
+            result = run(session, data)
+        withdraw.assert_called_once()
+        self.assertEqual((result["attempt"], result["decision"]), (2, "keep"))
+
     def test_two_shops_start_independently_and_preserve_failure_path(self):
         session, nav = Mock(stopping=False), navigator(0)
         session.observe.return_value = board("1-1")
@@ -84,7 +124,8 @@ class OpeningRunTests(unittest.TestCase):
         session, nav = service.Session(1, "framepool"), navigator(0)
         session.observe = Mock(return_value=board("1-1"))
         data = plan("shop")
-        data["nodes"]["judge"]["branches"][0].update(target="白露", quantity=2, refresh_limit=3)
+        data["nodes"]["judge"]["otherwise"] = None
+        data["nodes"]["judge"]["branches"][0].update(target="白露", quantity=2, refresh_limit=3, policy="best_effort")
 
         def degraded(session, state):
             self.assertEqual((state["quantity"], state["refresh_limit"]), (2, 3))
