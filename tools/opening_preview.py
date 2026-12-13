@@ -3,7 +3,39 @@ from html import escape
 
 from PySide6.QtWidgets import QTextBrowser
 
-from flow.opening_rules import ADVANCE_TARGETS, LABELS, exits, layers, validate
+from flow.opening_rules import ADVANCE_TARGETS, JUDGMENTS, LABELS, exits, layers, normalize, validate
+
+
+BOARD_ACTIONS = {*ADVANCE_TARGETS, "shop", "character_owned", "equipment_owned", "restart"}
+ENTRY = "程序会确认已进入 1-1 备战。若有奇遇介绍，会先关闭再核对。"
+ADVANCE = "程序会自动备战、处理武装箱、补齐阵容并出战。推进期间不自动合成装备。"
+CHOICES = "若有补给，选第 3 项；若有投资策略，选第 2 项；遭遇选难度最低的一项。"
+
+
+def skips_to_restart(node, nodes):
+    return node["kind"] in JUDGMENTS and bool(node["branches"]) and all(
+        dest is not None and nodes[dest]["kind"] == "restart" for _, dest in exits(node))
+
+
+def default_environment(reason, restarting):
+    why = {"environment": "这条路线只检查了候选，尚未选定投资环境。",
+           "environment_select": "刷新次数已用尽，仍未命中指定环境。"}.get(
+               reason, "未指定投资环境。")
+    purpose = "放弃本局前要先进入备战，" if restarting else ""
+    return f"{why}{purpose}程序会选择当前列表的第一项并确认。"
+
+
+def confirm_environment(name):
+    extra = "揭示随机环境后，程序会先点中央卡片，再点确认。" if normalize(name) == "蓝海" else ""
+    return f"程序会选择「{name}」并确认。{extra}{ENTRY}"
+
+
+def purchase(order):
+    text = f"程序会先查看当前货架，购买「{order['target']}」，本次买够 {order['quantity']} 张就停止。"
+    limit = order["refresh_limit"]
+    if limit == 0:
+        return text + "只看当前货架，不刷新。"
+    return text + f"未买够时最多刷新 {limit} 次，免费和付费刷新都计次，付费刷新会消耗金币。"
 
 
 def render_plan(plan, names, branch_label):
@@ -47,8 +79,18 @@ def render_plan(plan, names, branch_label):
             return "重开，回到第 1 步"
         return f"转到第 {steps[key]} 步「{LABELS[kind]}」"
 
-    def route(condition, target):
+    def route(condition, target, *, selected=False):
         line(f"{condition} → {destination(target)}", "#edb76d" if target is None else "#e3e7ef")
+        if target is None or selected or kind not in {"start", "affix", "partner", "environment", "environment_select"}:
+            return
+        # 首领和环境节点执行后仍未选定环境，按具体出口说明下一步是否需要进入备战。
+        following = nodes[target]
+        action = "restart" if skips_to_restart(following, nodes) else following["kind"]
+        if action in BOARD_ACTIONS:
+            line("　↳ 走这条路线时，" + default_environment(kind, action == "restart") + ENTRY, "#73cbe6")
+        elif action == "keep":
+            page = "投资环境页" if kind in {"environment", "environment_select"} else "首领信息页"
+            line(f"　↳ 走这条路线时，程序会停在{page}，不选择投资环境。", "#70cfaa")
 
     line("按顺序检查条件，只执行第一条命中的分支。", "#a7b2c4")
     retry = set()
@@ -60,11 +102,12 @@ def render_plan(plan, names, branch_label):
             route("确认入口，进入首领信息页", node["next"])
             continue
         if kind in ADVANCE_TARGETS:
+            line(ADVANCE + CHOICES, "#a7b2c4")
             route(f"到达 {ADVANCE_TARGETS[kind]} 备战后", node["next"])
             continue
         if not node["branches"]:
             line("尚未添加条件", "#edb76d")
-        elif all(target is not None and nodes[target]["kind"] == "restart" for _, target in exits(node)):
+        elif skips_to_restart(node, nodes):
             line("所有出口都指向重开，跳过此判断，直接重开并回到第 1 步。")
             continue
         if kind in {"affix", "partner", "character_owned", "equipment_owned"} and node["branches"]:
@@ -72,9 +115,12 @@ def render_plan(plan, names, branch_label):
         if kind == "shop":
             if node["branches"]:
                 order = node["branches"][0]
+                line(purchase(order))
                 route(branch_label(kind, order), order["next"])
             route("未买够", node["otherwise"])
             continue
+        if kind == "environment":
+            line("程序只读取三个候选并判断条件，不点击卡片。")
         selecting = kind == "environment_select"
         for i, branch in enumerate(node["branches"]):
             prefix = "如果" if i == 0 else "否则，如果"
@@ -83,15 +129,15 @@ def render_plan(plan, names, branch_label):
             else:
                 mode, _, target = branch_label(kind, branch).partition(" ")
                 condition = f"{mode}「{target}」"
-            route(prefix + condition, branch["next"])
+            route(prefix + condition, branch["next"], selected=selecting)
+            if selecting:
+                line("　↳ 命中时，" + confirm_environment(branch["target"]), "#73cbe6")
         if selecting:
             line("未命中时尝试刷新，按原顺序重新选择。", "#a7b2c4")
         route("刷新次数用尽仍未命中" if selecting else "其他情况", node["otherwise"])
 
     if retry:
         line(f"{'、'.join(sorted(retry))}在当前页面多次识别后仍无法确认时，重开。", "#a7b2c4")
-    if any(nodes[k]["kind"] in {*ADVANCE_TARGETS, "shop", "restart", "equipment_owned", "character_owned"} for k in seen):
-        line("进入备战或重开前，若尚未选择投资环境，默认选第一项。", "#a7b2c4")
     if len(nodes) > len(seen):
         line(f"另有 {len(nodes) - len(seen)} 个节点从开始无法到达，未列入流程。", "#edb76d")
     return "".join(rows)
@@ -119,21 +165,22 @@ def route_html(plan, names, branch_label, choices):
             key = None
     page = "首领信息页"
     stage = None
+    reason = None
     while key is not None:
         node = nodes[key]
         kind = node["kind"]
         targets = exits(node)
-        skipped = node.get("branches") and all(
-            dest is not None and nodes[dest]["kind"] == "restart" for _, dest in targets)
-        if skipped:
+        if skips_to_restart(node, nodes):
             card(LABELS[kind], "全部出口都重开，跳过此判断")
             kind = "restart"
-        if stage is None and kind in {*ADVANCE_TARGETS, "character_owned", "equipment_owned", "shop", "restart"}:
-            card("自动选择投资环境", "默认选第一项，进入 1-1 备战", "#73cbe6")
+        if stage is None and kind in BOARD_ACTIONS:
+            card("自动选择投资环境", default_environment(reason, kind == "restart"), "#73cbe6")
+            card("确认入场", ENTRY, "#73cbe6")
             stage = "1-1"
             page = "1-1 备战"
         if kind == "keep":
-            card("保留开局", f"停在{page}，结束刷取", "#70cfaa")
+            ending = "不选择投资环境，结束刷取" if stage is None else "结束刷取"
+            card("保留开局", f"停在{page}，{ending}", "#70cfaa")
             break
         if kind == "restart":
             card("重开", "放弃本局，结算后从首页开始下一局", "#ff9995")
@@ -146,13 +193,19 @@ def route_html(plan, names, branch_label, choices):
             if stage > target:
                 card("无法回退", f"已在{page}，无法返回 {target}", "#edb76d")
                 break
-            card(LABELS[kind], "已到达目标" if stage == target else f"从 {stage} 自动推进至 {target} 备战")
+            if stage == target:
+                card(LABELS[kind], "已到达目标，不再出战。")
+            else:
+                path = " → ".join([stage, *(s for s in ADVANCE_TARGETS.values() if stage < s <= target)])
+                card(LABELS[kind], f"{path}。{ADVANCE}")
+                card("途中自动选择", CHOICES, "#73cbe6")
             stage = target
             page = f"{stage} 备战"
             key = node["next"]
         else:
             if kind in {"environment", "environment_select"} and stage is None:
                 page = "投资环境页"
+                reason = kind
             if ((kind in {"affix", "partner"} and page != "首领信息页")
                     or (kind in {"environment", "environment_select"} and stage is not None)):
                 card("页面不匹配", f"已在{page}，无法执行「{LABELS[kind]}」", "#edb76d")
@@ -172,13 +225,18 @@ def route_html(plan, names, branch_label, choices):
                 links.append((key, port))
                 lines.append(f'<a href="route:{len(links)-1}" style="color:{color}; text-decoration:none">'
                              f'{marker}　{escape(label)}　→　{destination}</a>')
-            detail = page
             if kind == "shop":
-                detail += " · 免费和付费刷新均计次"
+                detail = f"{page}。{purchase(node['branches'][0])}"
             elif kind == "environment_select":
-                detail += " · 未命中时尝试刷新"
+                detail = "程序按条件顺序选择第一个命中的环境。未命中时，有刷新次数就刷新并重新检查。"
+            elif kind == "environment":
+                detail = "程序只读取三个候选并判断条件，不点击卡片。"
+            else:
+                detail = f"程序在{page}按顺序检查条件，走第一条命中的分支。"
             card(LABELS[kind], detail, branches='<p style="line-height:150%">' + "<br>".join(lines) + "</p>")
             if kind == "environment_select" and selected != "otherwise":
+                name = node["branches"][selected]["target"]
+                card("确认投资环境", confirm_environment(name), "#73cbe6")
                 stage = "1-1"
                 page = "1-1 备战"
             key = dict(targets)[selected]

@@ -1842,8 +1842,9 @@ class GuiTests(unittest.TestCase):
         order["next"] = "keep"
         self.assertIn("买够 白露 × 2", self.preview_text())
         view = route_view(editor.plan, editor.icons, editor.branch_label)
-        self.assertIn("默认选第一项", view.toPlainText())
+        self.assertIn("程序会选择当前列表的第一项", view.toPlainText())
         self.assertIn("停在1-1 备战", view.toPlainText())
+        self.assertIn("最多刷新 3 次，免费和付费刷新都计次", view.toPlainText())
         view.anchorClicked.emit(QUrl("route:1"))
         self.assertIn("放弃本局", view.toPlainText())
         self.assertNotIn("停在1-1", view.toPlainText())
@@ -1863,11 +1864,73 @@ class GuiTests(unittest.TestCase):
             {"target": "蓝海", "mode": "present", "next": "keep"}])
         for selection, default in ((0, False), ("otherwise", True)):
             html, _ = route_html(data, editor.icons, editor.branch_label, {"boss": selection})
-            self.assertEqual("默认选第一项" in html, default)
+            self.assertEqual("程序会选择当前列表的第一项" in html, default)
         data = plan()
         html, _ = route_html(data, editor.icons, editor.branch_label, {})
         self.assertIn("停在首领信息页", html)
-        self.assertNotIn("默认选第一项", html)
+        self.assertNotIn("程序会选择当前列表的第一项", html)
+
+    def test_preview_describes_actions_before_battle_and_on_each_exit(self):
+        from opening_preview import route_html, render_plan
+        from test_opening_rules import plan
+        editor = self.window.opening_editor
+        data = plan()
+        nodes = data["nodes"]
+        nodes["boss"].update(kind="environment", branches=[
+            {"target": "蓝海", "mode": "present", "next": "battle"}], otherwise="keep")
+        nodes["battle"] = {"kind": "advance_1_3", "next": "keep"}
+        del nodes["restart"]
+        html, _ = route_html(data, editor.icons, editor.branch_label, {})
+        self.assertLess(html.index("只检查了候选"), html.index("确认入场"))
+        self.assertLess(html.index("确认入场"), html.index("1-1 → 1-2 → 1-3"))
+        self.assertIn("投资策略，选第 2 项", html)
+        self.assertIn("不自动合成装备", html)
+        other, _ = route_html(data, editor.icons, editor.branch_label, {"boss": "otherwise"})
+        self.assertIn("停在投资环境页，不选择投资环境", other)
+        self.assertNotIn("确认入场", other)
+        overview = render_plan(data, editor.icons, editor.branch_label)
+        self.assertEqual(overview.count("当前列表的第一项"), 1)
+        self.assertIn("停在投资环境页，不选择投资环境", overview)
+
+    def test_default_environment_is_explained_once_at_first_board_action(self):
+        from opening_preview import route_html, render_plan
+        from test_opening_rules import plan
+        editor = self.window.opening_editor
+        data = plan()
+        nodes = data["nodes"]
+        nodes["boss"].update(kind="shop", branches=[
+            dict(target="白露", mode="present", quantity=2, refresh_limit=0, next="battle")])
+        nodes["battle"] = {"kind": "advance_1_2", "next": "keep"}
+        for text in (route_html(data, editor.icons, editor.branch_label, {})[0],
+                     render_plan(data, editor.icons, editor.branch_label)):
+            self.assertEqual(text.count("当前列表的第一项"), 1)
+            self.assertIn("未指定投资环境", text)
+            self.assertIn("只看当前货架，不刷新", text)
+        nodes["boss"].update(kind="environment_select", branches=[
+            dict(target="蓝海", mode="present", next="battle")])
+        hit, _ = route_html(data, editor.icons, editor.branch_label, {})
+        self.assertIn("先点中央卡片", hit)
+        self.assertNotIn("当前列表的第一项", hit)
+        miss, _ = route_html(data, editor.icons, editor.branch_label, {"boss": "otherwise"})
+        self.assertIn("刷新次数已用尽", miss)
+        self.assertIn("放弃本局前要先进入备战", miss)
+        self.assertNotIn("先点中央卡片", miss)
+        overview = render_plan(data, editor.icons, editor.branch_label)
+        self.assertLess(overview.index("先点中央卡片"), overview.index("刷新次数用尽仍未命中"))
+        self.assertEqual(overview.count("当前列表的第一项"), 1)
+        self.assertIn("走这条路线时，刷新次数已用尽", overview)
+        nodes["boss"]["branches"][0]["target"] = "<b>新环境</b>"
+        self.assertIn("&lt;b&gt;新环境&lt;/b&gt;", route_html(data, editor.icons, editor.branch_label, {})[0])
+
+    def test_direct_restart_enters_board_before_withdrawal(self):
+        from opening_preview import route_html, render_plan
+        editor = self.window.opening_editor
+        data = {"name": "重开", "version": 1, "nodes": {
+            "start": {"kind": "start", "next": "again"}, "again": {"kind": "restart"}}}
+        for text in (route_html(data, editor.icons, editor.branch_label, {})[0],
+                     render_plan(data, editor.icons, editor.branch_label)):
+            self.assertIn("放弃本局前要先进入备战", text)
+            self.assertNotIn("跳过此判断", text)
 
     def test_preview_reads_unsaved_plan_without_input_or_changes(self):
         from copy import deepcopy
