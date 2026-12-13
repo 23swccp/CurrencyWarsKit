@@ -835,6 +835,25 @@ def request(command, info=None, data=None):
         raise RuntimeError("服务通信失败或超时；操作可能仍在运行，先用 status 查询状态") from error
 
 
+def connect_game():
+    from game_window import find_game
+
+    init_maa()
+    hwnd = find_game(windows("")["windows"])
+    current = status()
+    if current["result"] != "success":
+        return current
+    if current["status"] == "stopped":
+        current = start(hwnd, "framepool", "foreground")
+    if current["result"] != "success":
+        return current
+    if current.get("status") != "idle":
+        raise RuntimeError("服务正在执行操作或停止，请稍后重试")
+    if not current.get("connected") or current.get("hwnd") != hwnd:
+        raise RuntimeError("现有服务未连接到当前游戏，请先从工具菜单停止服务，再重试")
+    return current
+
+
 def start(hwnd, method, input_mode):
     DIRECTORY.mkdir(parents=True, exist_ok=True)
     ready = DIRECTORY / f"start-{uuid4().hex}.json"

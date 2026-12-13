@@ -165,6 +165,29 @@ class SynthesisTests(unittest.TestCase):
         self.assertEqual(result["message"], "合成预览待核对")
         confirm.assert_not_called()
 
+    def test_shifted_preview_clicks_once(self):
+        controller = Replay()
+        controller.swipes.append((0, 0, 0, 0, 0))
+        controller.image = np.roll(frame("confirm"), 4, axis=0)
+        self.assertTrue(controller.set_screenshot_use_raw_size(True))
+        self.assertTrue(controller.post_connection().wait().succeeded)
+        result = synthesis.confirm(controller, frame("confirm"), [1802, 542, 36, 31])
+        self.assertTrue(result["succeeded"], result)
+        self.assertEqual(controller.clicks, [(1820, 557)])
+
+    def test_missing_checkmark_never_confirms(self):
+        controller = Replay()
+        controller.image = frame("confirm")
+        controller.image[542:573, 1802:1838] = 0
+        self.assertTrue(controller.set_screenshot_use_raw_size(True))
+        self.assertTrue(controller.post_connection().wait().succeeded)
+        with patch("screens.synthesis.WAIT", 0.3):
+            result = synthesis.confirm(controller, frame("confirm"), [1802, 542, 36, 31])
+        self.assertFalse(result["succeeded"])
+        self.assertEqual(result["stage"], "SynthesisConfirm")
+        self.assertEqual(controller.clicks, [])
+        self.assertEqual(controller.swipes, [])
+
     def test_changed_product_before_confirmation_does_not_click(self):
         controller = Replay()
         controller.swipes.append((0, 0, 0, 0, 0))
@@ -177,7 +200,8 @@ class SynthesisTests(unittest.TestCase):
             result = synthesis.confirm(controller, frame("confirm"), [1802, 542, 36, 31])
         self.assertFalse(result["succeeded"])
         self.assertIsNotNone(result["nodes"])
-        self.assertFalse(result["nodes"][0][1])
+        self.assertEqual(result["stage"], "SynthesisConfirm")
+        self.assertFalse(result["nodes"][-1][1])
         self.assertEqual(controller.clicks, [])
 
     def test_confirmation_failure_stops_and_preserves_pending_recipe(self):
@@ -187,14 +211,14 @@ class SynthesisTests(unittest.TestCase):
         session.controller.post_swipe.return_value.wait.return_value.succeeded = True
         inventory = {"a": {"id": "folding_knife", "box": [10, 20, 70, 70]},
                      "b": {"id": "lucky_star", "box": [10, 100, 70, 70]}}
-        task = {"succeeded": False, "nodes": [("SynthesisConfirm", True)]}
+        task = {"succeeded": False, "stage": "SynthesisBoard", "nodes": [("SynthesisConfirm", True)]}
         with patch("screens.synthesis.load_templates"), patch("screens.synthesis.sleep"), \
                 patch("screens.synthesis.preview", return_value={"button": [1, 2, 3, 4]}), \
                 patch("screens.synthesis.confirm", return_value=task) as confirm:
             _, _, result, clicked = synthesis.run(session, "before", inventory)
         self.assertTrue(clicked)
-        self.assertEqual(result["message"], "合成确认或返回备战待核对")
         self.assertEqual(result["pending"]["recipe"]["result"], "high_frequency_chainsaw")
+        self.assertIn("SynthesisBoard", result["message"])
         self.assertEqual(result["pipeline"], task)
         confirm.assert_called_once()
 

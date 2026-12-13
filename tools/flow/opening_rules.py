@@ -3,14 +3,18 @@ from collections import defaultdict, deque
 import json
 from pathlib import Path
 
+from game.traits import roster
+
 AFFIX_DIR = Path(__file__).resolve().parents[2] / "asset" / "gui" / "affixes"
 ENVIRONMENT_DIR = Path(__file__).resolve().parents[2] / "asset" / "gui" / "environments"
-LABELS = {"start": "开始", "affix": "首领词条", "environment": "投资环境",
+ADVANCE_TARGETS = {"advance_1_2": "1-2", "advance_1_3": "1-3"}
+LABELS = {"start": "开始", "shop": "刷商店", "affix": "首领词条", "environment": "投资环境",
           "environment_select": "投资环境选择", "partner": "奇遇伙伴",
           "character_candidate": "角色候选", "character_owned": "已拥有角色",
           "equipment_candidate": "装备候选", "equipment_owned": "已获得装备",
+          **{kind: f"打到 {target}" for kind, target in ADVANCE_TARGETS.items()},
           "restart": "重开", "keep": "保留开局"}
-JUDGMENTS = frozenset(LABELS) - {"start", "restart", "keep"}
+JUDGMENTS = frozenset(LABELS).difference(ADVANCE_TARGETS, ("start", "restart", "keep"))
 
 
 def catalog():
@@ -41,7 +45,7 @@ def read_json(path):
 
 
 def exits(node):
-    if node["kind"] == "start":
+    if node["kind"] == "start" or node["kind"] in ADVANCE_TARGETS:
         return [("next", node["next"])]
     if node["kind"] in JUDGMENTS:
         return [(i, branch["next"]) for i, branch in enumerate(node["branches"])] + [
@@ -99,8 +103,8 @@ def validate(plan, names, *, ready=True):
                 raise ValueError(f"节点 {node_id} 的坐标无效")
         if kind == "start":
             starts.append(node_id)
-            if "next" not in node:
-                raise ValueError(f"开始节点 {node_id} 缺少出口")
+        if (kind == "start" or kind in ADVANCE_TARGETS) and "next" not in node:
+            raise ValueError(f"{LABELS[kind]}节点 {node_id} 缺少出口")
         if kind in JUDGMENTS:
             branches = node.get("branches")
             if not isinstance(branches, list) or "otherwise" not in node:
@@ -112,6 +116,13 @@ def validate(plan, names, *, ready=True):
                         or (kind == "environment_select" and branch["mode"] != "present")
                         or "next" not in branch):
                     raise ValueError(f"节点 {node_id} 的第 {i} 条条件无效")
+            # 防：导入的商店节点会触发购买与付费刷新，必须明确唯一目标和次数。
+            if kind == "shop" and branches:
+                order = branches[0]
+                if (len(branches) != 1 or order["mode"] != "present" or order["target"] not in roster()[0]
+                        or type(order.get("quantity")) is not int or not 1 <= order["quantity"] <= 2147483647
+                        or type(order.get("refresh_limit")) is not int or not 0 <= order["refresh_limit"] <= 2147483647):
+                    raise ValueError(f"节点 {node_id} 需要一个有效的刷商店角色、正数购买张数和非负刷新上限")
             if ready and not branches:
                 raise ValueError(f"节点 {node_id} 至少需要一条条件")
     for node_id, node in nodes.items():
@@ -121,7 +132,7 @@ def validate(plan, names, *, ready=True):
             if target is not None and nodes[target].get("kind") == "start":
                 raise ValueError("开始节点不能接收连线")
             if ready and target is None:
-                label = f"条件 {port + 1}" if isinstance(port, int) else "其他情况" if port == "otherwise" else "开始"
+                label = f"条件 {port + 1}" if isinstance(port, int) else "其他情况" if port == "otherwise" else "下一步"
                 raise ValueError(f"{LABELS[node['kind']]}节点 {node_id} 的「{label}」出口未连接")
     if len(starts) != 1:
         raise ValueError("方案必须恰有一个开始节点")
@@ -172,6 +183,10 @@ def read_affixes(sample, names):
     return found, complete
 
 
+def shop_exit(order, bought):
+    return 0 if bought >= order["quantity"] else "otherwise"
+
+
 def evaluate(plan, sample, names):
     node_id = validate(plan, names)
     nodes = plan["nodes"]
@@ -184,9 +199,19 @@ def evaluate(plan, sample, names):
         kind = node["kind"]
         if kind in ("keep", "restart"):
             return {"result": "success", "decision": kind, "path": path}
-        if kind == "start":
+        if kind == "start" or kind in ADVANCE_TARGETS:
+            if kind in ADVANCE_TARGETS:
+                step["target"] = ADVANCE_TARGETS[kind]
             port = "next"
             target = node["next"]
+        elif kind == "shop":
+            counts = observations.get("shop", {})
+            # 防：商店样本按节点记录购买张数，不能用已有角色代替购买结果。
+            if not isinstance(counts, dict) or type(counts.get(node_id)) is not int or counts[node_id] < 0:
+                return {"result": "uncertain", "message": f"缺少刷商店节点 {node_id} 的购买张数", "path": path}
+            order = node["branches"][0]
+            port = shop_exit(order, counts[node_id])
+            target = dict(exits(node))[port]
         else:
             # 防：不同阶段的样本不能互相证明目标未出现。
             observation_key = "environment" if kind == "environment_select" else kind

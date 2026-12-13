@@ -71,30 +71,40 @@ def preview(reader, image, recipe):
 
 def confirm(controller, image, button):
     x, y, w, h = button
-    left, top = x - 210, y - 103
-    right, bottom = x + 70, y + h + 12
-    # 防：确认框位于画面边缘，无法锁定完整预览。
-    if left < 0 or top < 0 or right > image.shape[1] or bottom > image.shape[0]:
-        raise InputUncertain("合成预览不完整，未发送确认")
     resource = Resource()
-    resource.override_image("confirm.png", image[top:bottom, left:right].copy())
+    pipeline = {}
+    # preview 已核实配方与面具。点击前同帧复核三件图标和绿勾未变，避开底板动画。
+    regions = [(x+dx, y+dy, ICON_SIZE, ICON_SIZE) for dx, dy in ICON_OFFSETS]
+    for index, (left, top, width, height) in enumerate([*regions, button]):
+        # 贴边时仅裁去搜索余量，图标完整性已由 preview 核对。
+        x0, y0 = max(0, left-5), max(0, top-5)
+        x1, y1 = min(image.shape[1], left+width+5), min(image.shape[0], top+height+5)
+        name = f"SynthesisIcon{index}" if index < len(regions) else "SynthesisCheckmark"
+        resource.override_image(f"{name}.png", image[top:top+height, left:left+width].copy())
+        pipeline[name] = {"recognition": {"type": "TemplateMatch", "param": {
+            "template": [f"{name}.png"], "roi": [x0, y0, x1-x0, y1-y0],
+            "threshold": [0.95], "method": 5}}}
     with Image.open(ASSETS / "preparation" / "shop.png") as source:
         resource.override_image("board.png", np.asarray(source.convert("RGB"))[:, :, ::-1].copy())
     tasker = Tasker()
     if not tasker.bind(resource, controller) or not tasker.inited:
         raise RuntimeError("合成确认 Pipeline 初始化失败")
-    pipeline = {
-        "SynthesisConfirm": {"recognition": {"type": "TemplateMatch", "param": {
-            "template": ["confirm.png"], "roi": [left, top, right-left, bottom-top], "threshold": [0.95], "method": 5}},
-            "action": {"type": "Click", "param": {"target": [x, y, w, h]}},
+    pipeline.update({
+        "SynthesisPreview": {"post_delay": 0, "timeout": int(WAIT * 1000), "next": ["SynthesisConfirm"]},
+        "SynthesisConfirm": {"recognition": {"type": "And", "param": {"all_of": list(pipeline)}},
+            "action": {"type": "Click", "param": {"target": [x+w//2, y+h//2, 1, 1]}},
             "post_delay": 350, "timeout": int(WAIT * 1000), "next": ["SynthesisBoard"]},
         "SynthesisBoard": {"recognition": {"type": "TemplateMatch", "param": {
             "template": ["board.png"], "roi": [1520, 800, 220, 260], "threshold": [0.9], "method": 5}}},
-    }
-    job = run_pipeline(tasker, "SynthesisConfirm", pipeline)
+    })
+    job = run_pipeline(tasker, "SynthesisPreview", pipeline)
     detail = job.get()
     nodes = [(node.name, node.completed) for node in detail.nodes] if detail else None
-    return {"succeeded": job.succeeded, "nodes": nodes}
+    stage = "SynthesisPreview"
+    for name, completed in nodes or ():
+        if completed and name in pipeline and "next" in pipeline[name]:
+            stage = pipeline[name]["next"][0]
+    return {"succeeded": job.succeeded, "nodes": nodes, "stage": stage}
 
 
 def counts(inventory):
@@ -161,7 +171,7 @@ def run(session, image, inventory):
             task = confirm(session.controller, image, checked["button"])
             if not task["succeeded"]:
                 image = session.preparation_frame()
-                return image, inventory, {"result": "uncertain", "message": "合成确认或返回备战待核对",
+                return image, inventory, {"result": "uncertain", "message": f"合成待核对：{task['stage']}，节点：{task['nodes']}",
                                           "completed": done, "pending": choice, "pipeline": task}, clicked
             deadline = monotonic() + WAIT
             while True:

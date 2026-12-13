@@ -1,0 +1,214 @@
+"""把当前方案的分支和去向写成只读的中文说明。"""
+from html import escape
+
+from PySide6.QtWidgets import QTextBrowser
+
+from flow.opening_rules import ADVANCE_TARGETS, LABELS, exits, layers, validate
+
+
+def render_plan(plan, names, branch_label):
+    nodes = plan["nodes"]
+    rows = []
+
+    def line(text, color="#e3e7ef", *, heading=False):
+        style = "font-size: 12pt; font-weight: bold; margin-top: 16px" if heading else "margin-top: 5px"
+        rows.append(f'<p style="color: {color}; {style}; margin-bottom: 0">{escape(text)}</p>')
+
+    line(plan["name"].strip() or "未命名方案", heading=True)
+    try:
+        start = validate(plan, names)
+    except ValueError as error:
+        line(f"草稿暂不能运行 · {error}", "#edb76d")
+        # 未命名和未接线仍可预览，结构损坏时只显示校验提示。
+        try:
+            start = validate({**plan, "name": plan["name"].strip() or "未命名方案"}, names, ready=False)
+        except ValueError:
+            return "".join(rows)
+
+    # 按出口顺序收集可达节点，同一节点即使有多个入口也只展开一次。
+    order = [start]
+    seen = {start}
+    for key in order:
+        for _, target in exits(nodes[key]):
+            if target is not None and target not in seen:
+                seen.add(target)
+                order.append(target)
+    levels = layers(nodes)
+    actions = [k for k in order if nodes[k]["kind"] not in {"keep", "restart"}]
+    steps = {key: i for i, key in enumerate(sorted(actions, key=levels.get), 1)}
+
+    def destination(key):
+        if key is None:
+            return "未连接"
+        kind = nodes[key]["kind"]
+        if kind == "keep":
+            return "保留开局，停止刷取"
+        if kind == "restart":
+            return "重开，回到第 1 步"
+        return f"转到第 {steps[key]} 步「{LABELS[kind]}」"
+
+    def route(condition, target):
+        line(f"{condition} → {destination(target)}", "#edb76d" if target is None else "#e3e7ef")
+
+    line("按顺序检查条件，只执行第一条命中的分支。", "#a7b2c4")
+    retry = set()
+    for key, number in steps.items():
+        node = nodes[key]
+        kind = node["kind"]
+        line(f"{number:02}　{LABELS[kind]}", "#c6b5ff", heading=True)
+        if kind == "start":
+            route("确认入口，进入首领信息页", node["next"])
+            continue
+        if kind in ADVANCE_TARGETS:
+            route(f"到达 {ADVANCE_TARGETS[kind]} 备战后", node["next"])
+            continue
+        if not node["branches"]:
+            line("尚未添加条件", "#edb76d")
+        elif all(target is not None and nodes[target]["kind"] == "restart" for _, target in exits(node)):
+            line("所有出口都指向重开，跳过此判断，直接重开并回到第 1 步。")
+            continue
+        if kind in {"affix", "partner", "character_owned", "equipment_owned"} and node["branches"]:
+            retry.add(LABELS[kind])
+        if kind == "shop":
+            if node["branches"]:
+                order = node["branches"][0]
+                route(branch_label(kind, order), order["next"])
+            route("未买够", node["otherwise"])
+            continue
+        selecting = kind == "environment_select"
+        for i, branch in enumerate(node["branches"]):
+            prefix = "如果" if i == 0 else "否则，如果"
+            if selecting:
+                condition = f"选中「{branch['target']}」并进入备战"
+            else:
+                mode, _, target = branch_label(kind, branch).partition(" ")
+                condition = f"{mode}「{target}」"
+            route(prefix + condition, branch["next"])
+        if selecting:
+            line("未命中时尝试刷新，按原顺序重新选择。", "#a7b2c4")
+        route("刷新次数用尽仍未命中" if selecting else "其他情况", node["otherwise"])
+
+    if retry:
+        line(f"{'、'.join(sorted(retry))}在当前页面多次识别后仍无法确认时，重开。", "#a7b2c4")
+    if any(nodes[k]["kind"] in {*ADVANCE_TARGETS, "shop", "restart", "equipment_owned", "character_owned"} for k in seen):
+        line("进入备战或重开前，若尚未选择投资环境，默认选第一项。", "#a7b2c4")
+    if len(nodes) > len(seen):
+        line(f"另有 {len(nodes) - len(seen)} 个节点从开始无法到达，未列入流程。", "#edb76d")
+    return "".join(rows)
+
+
+def route_html(plan, names, branch_label, choices):
+    """沿模拟出口走一遍，只在首次需要备战的位置插入默认环境。"""
+    nodes = plan["nodes"]
+    rows = []
+    links = []
+
+    def card(title, detail, color="#bdadff", branches=""):
+        rows.append(f'<tr><td width="56" bgcolor="#262b36" align="center">'
+                    f'<b style="color:{color}">{len(rows)+1:02}</b></td>'
+                    f'<td bgcolor="#303643"><b style="color:{color}">{escape(title)}</b>'
+                    f'&nbsp;&nbsp; <span style="color:#c1cbdc">{escape(detail)}</span>{branches}</td></tr>')
+
+    try:
+        key = validate(plan, names)
+    except ValueError as error:
+        card("草稿暂不能运行", str(error), "#edb76d")
+        try:
+            key = validate({**plan, "name": plan["name"].strip() or "未命名方案"}, names, ready=False)
+        except ValueError:
+            key = None
+    page = "首领信息页"
+    stage = None
+    while key is not None:
+        node = nodes[key]
+        kind = node["kind"]
+        targets = exits(node)
+        skipped = node.get("branches") and all(
+            dest is not None and nodes[dest]["kind"] == "restart" for _, dest in targets)
+        if skipped:
+            card(LABELS[kind], "全部出口都重开，跳过此判断")
+            kind = "restart"
+        if stage is None and kind in {*ADVANCE_TARGETS, "character_owned", "equipment_owned", "shop", "restart"}:
+            card("自动选择投资环境", "默认选第一项，进入 1-1 备战", "#73cbe6")
+            stage = "1-1"
+            page = "1-1 备战"
+        if kind == "keep":
+            card("保留开局", f"停在{page}，结束刷取", "#70cfaa")
+            break
+        if kind == "restart":
+            card("重开", "放弃本局，结算后从首页开始下一局", "#ff9995")
+            break
+        if kind == "start":
+            card("开始", "进入首领信息页")
+            key = node["next"]
+        elif kind in ADVANCE_TARGETS:
+            target = ADVANCE_TARGETS[kind]
+            if stage > target:
+                card("无法回退", f"已在{page}，无法返回 {target}", "#edb76d")
+                break
+            card(LABELS[kind], "已到达目标" if stage == target else f"从 {stage} 自动推进至 {target} 备战")
+            stage = target
+            page = f"{stage} 备战"
+            key = node["next"]
+        else:
+            if kind in {"environment", "environment_select"} and stage is None:
+                page = "投资环境页"
+            if ((kind in {"affix", "partner"} and page != "首领信息页")
+                    or (kind in {"environment", "environment_select"} and stage is not None)):
+                card("页面不匹配", f"已在{page}，无法执行「{LABELS[kind]}」", "#edb76d")
+                break
+            if not node["branches"]:
+                card(LABELS[kind], "尚未设置购买目标" if kind == "shop" else "尚未添加条件", "#edb76d")
+                break
+            selected = choices.get(key, 0)
+            lines = []
+            for port, dest in targets:
+                if port == "otherwise":
+                    label = {"shop": "未买够", "environment_select": "刷新用尽仍未命中"}.get(kind, "其他情况")
+                else:
+                    label = branch_label(kind, node["branches"][port])
+                destination = LABELS[nodes[dest]["kind"]] if dest is not None else "未连接"
+                color, marker = ("#d2c6ff", "●") if port == selected else ("#b2bed0", "○")
+                links.append((key, port))
+                lines.append(f'<a href="route:{len(links)-1}" style="color:{color}; text-decoration:none">'
+                             f'{marker}　{escape(label)}　→　{destination}</a>')
+            detail = page
+            if kind == "shop":
+                detail += " · 免费和付费刷新均计次"
+            elif kind == "environment_select":
+                detail += " · 未命中时尝试刷新"
+            card(LABELS[kind], detail, branches='<p style="line-height:150%">' + "<br>".join(lines) + "</p>")
+            if kind == "environment_select" and selected != "otherwise":
+                stage = "1-1"
+                page = "1-1 备战"
+            key = dict(targets)[selected]
+        if key is None:
+            card("未连接", "请在画布上为该出口添加下一步", "#edb76d")
+    return ('<table width="100%" cellspacing="5" cellpadding="11">' + "".join(rows) + "</table>", links)
+
+
+def route_view(plan, names, branch_label):
+    view = QTextBrowser()
+    view.setObjectName("routeView")
+    view.setOpenLinks(False)
+    view.setStyleSheet("QTextBrowser { background: #191c23; border: none; padding: 8px; }")
+    choices = {}
+
+    def draw():
+        html, links = route_html(plan, names, branch_label, choices)
+        view.setHtml(f'<h3>{escape(plan["name"].strip() or "未命名方案")}</h3>'
+                     '<span style="color:#b2bed0">默认展示第一条分支，点击其他分支切换路线。仅模拟，不操作游戏。</span>' + html)
+        return links
+
+    current = draw()
+
+    def switch(url):
+        key, port = current[int(url.path())]
+        choices[key] = port
+        scroll = view.verticalScrollBar()
+        position = scroll.value()
+        current[:] = draw()
+        scroll.setValue(position)
+
+    view.anchorClicked.connect(switch)
+    return view

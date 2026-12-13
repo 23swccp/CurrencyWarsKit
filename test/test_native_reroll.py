@@ -25,6 +25,9 @@ def navigator():
 
 
 class NativeRerollTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("flow.navigation.sleep"))
+
     def session(self):
         session = service.Session(1, "framepool")
         session.observe = Mock(return_value=board())
@@ -43,6 +46,7 @@ class NativeRerollTests(unittest.TestCase):
         seen = []
         session.observe.side_effect = lambda: seen.append(session.synthesize_equipment) or board()
         with patch("flow.native_reroll.Navigator") as navigator:
+            navigator.return_value.dismiss_adventure_intro.return_value = None
             navigator.return_value.observe.return_value = (["开始货币战争"], [])
             navigator.return_value.run.side_effect = [{"result": "success", "screen": "首领信息"},
                                                       {"screen": "投资环境"},
@@ -53,12 +57,35 @@ class NativeRerollTests(unittest.TestCase):
 
     def test_adventure_intro_is_closed_before_checking_target(self):
         session, nav = self.session(), navigator()
-        session.observe.side_effect = [{"result": "uncertain", "screen": "备战"}, board("1-1")]
+        session.observe.side_effect = [board(), board("1-1")]
         nav.dismiss_adventure_intro.return_value = {"result": "success"}
         with patch("flow.native_reroll.Navigator", return_value=nav):
             result = service.native_reroll(session, options(node="1-1"))
         self.assertEqual(result["result"], "success")
         nav.dismiss_adventure_intro.assert_called_once()
+
+    def test_stop_during_intro_prevents_further_observation(self):
+        session, nav = self.session(), navigator()
+
+        def stop():
+            session.stopping = True
+            return {"result": "success"}
+
+        nav.dismiss_adventure_intro.side_effect = stop
+        with patch("flow.native_reroll.Navigator", return_value=nav), self.assertLogs("cw", level="WARNING"):
+            result = service.native_reroll(session, options())
+        self.assertEqual(result["result"], "failed")
+        session.observe.assert_called_once()
+
+    def test_entry_animation_is_bounded_before_restart(self):
+        session, nav = self.session(), navigator()
+        session.observe.return_value = {"result": "uncertain", "screen": "备战", "gold": None}
+        with patch("flow.native_reroll.Navigator", return_value=nav), patch("flow.native_reroll.withdraw") as quit_game, self.assertLogs("cw", level="WARNING") as logs:
+            result = service.native_reroll(session, options())
+        self.assertEqual(result["result"], "uncertain")
+        self.assertEqual(session.observe.call_count, 3)
+        self.assertIn("投资环境选择后", str(logs.output))
+        quit_game.assert_not_called()
 
     def test_adventure_intro_failure_stops_with_details(self):
         session, nav = self.session(), navigator()
@@ -236,7 +263,8 @@ class NativeRerollTests(unittest.TestCase):
 
     def test_unmatched_environment_withdraws_and_retries(self):
         session = self.session()
-        session.observe.side_effect = [board(), board("2-3", 80)]
+        session.observe.side_effect = [{"result": "uncertain", "screen": "备战", "gold": None},
+                                       board(), board("2-3", 80)]
         first, second = navigator(), navigator()
         first.run.side_effect = [{"result": "success", "screen": "首领信息"},
                                  {"screen": "投资环境"},

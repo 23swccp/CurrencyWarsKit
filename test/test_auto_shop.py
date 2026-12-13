@@ -20,6 +20,33 @@ def plan():
 
 
 class AutoShopTests(unittest.TestCase):
+    def test_auto_opened_shelf_checked_even_at_refresh_limit(self):
+        session = Mock(stopping=False)
+        session.observe.side_effect = [market(), board(), board()]
+        session.shop.side_effect = [board(), market("白露"), board()]
+        session.buy_character.return_value = {"result": "success", "evidence": {}}
+        state = dict(plan(), refreshed=2)
+        self.assertEqual(run(session, state)["result"], "success")
+        self.assertEqual(session.shop.call_args_list, [call("closed"), call("open"), call("closed")])
+        self.assertEqual(state["bought"], 1)
+        session.refresh_shop.assert_not_called()
+
+    def test_close_failure_preserves_details(self):
+        session = Mock(stopping=False)
+        session.observe.return_value = market()
+        session.shop.return_value = {"result": "uncertain", "message": "收起待确认"}
+        self.assertEqual(run(session, plan()), session.shop.return_value)
+        session.shop.assert_called_once_with("closed")
+        session.observe.assert_called_once()
+
+    def test_shop_still_open_stops_after_one_close(self):
+        session = Mock(stopping=False)
+        session.observe.return_value = market()
+        session.shop.return_value = board()
+        self.assertEqual(run(session, plan())["result"], "uncertain")
+        session.shop.assert_called_once_with("closed")
+        session.buy_character.assert_not_called()
+
     def test_refreshes_then_buys_user_target_and_stops(self):
         session = Mock(stopping=False)
         session.observe.side_effect = [board(), board()]

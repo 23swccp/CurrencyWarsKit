@@ -44,6 +44,7 @@ def main():
     sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="货币战争 CLI：窗口连接与常驻服务")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("connect-game", help="自动查找星穹铁道并连接服务")
     commands.add_parser("status", help="查询后台服务状态")
     commands.add_parser("battle-result", help="查询最近一场战斗回执")
     commands.add_parser("stop", help="等待当前操作结束，释放连接并停止服务")
@@ -279,6 +280,8 @@ def main():
             if args.command == "windows":
                 service.init_maa()
                 data = service.windows(args.title)
+            elif args.command == "connect-game":
+                data = service.connect_game()
             elif args.command == "start":
                 data = service.start(args.hwnd, args.method, args.input)
             elif args.command == "status":

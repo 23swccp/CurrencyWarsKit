@@ -29,6 +29,39 @@ def plan():
 
 
 class OpeningRulesTests(unittest.TestCase):
+    def test_shop_orders_are_validated_and_simulated_by_node(self):
+        data = plan()
+        order = {"mode": "present", "target": "白露", "quantity": 2, "refresh_limit": 0, "next": "keep"}
+        data["nodes"]["boss"].update(kind="shop", branches=[order])
+        self.assertEqual(evaluate(data, {"shop": {"boss": 2}}, NAMES)["decision"], "keep")
+        self.assertEqual(evaluate(data, {"shop": {"boss": 1}}, NAMES)["decision"], "restart")
+        self.assertEqual(evaluate(data, {"shop": {}}, NAMES)["result"], "uncertain")
+        for changes in ({"target": "未知角色"}, {"quantity": 0}, {"refresh_limit": -1},
+                        {"mode": "absent"}, {"refresh_limit": True}):
+            data["nodes"]["boss"]["branches"] = [{**order, **changes}]
+            with self.assertRaisesRegex(ValueError, "刷商店"):
+                validate(data, NAMES)
+        data["nodes"]["boss"]["branches"] = [order, order]
+        with self.assertRaises(ValueError):
+            validate(data, NAMES)
+
+    def test_advance_nodes_require_next_and_preview_in_order(self):
+        rule = plan()
+        nodes = rule["nodes"]
+        nodes["boss"]["branches"][0]["next"] = "two"
+        nodes["two"] = {"kind": "advance_1_2", "next": "three"}
+        nodes["three"] = {"kind": "advance_1_3", "next": None}
+        validate(rule, NAMES, ready=False)
+        with self.assertRaisesRegex(ValueError, "出口未连接"):
+            validate(rule, NAMES)
+        nodes["three"]["next"] = "two"
+        with self.assertRaisesRegex(ValueError, "循环"):
+            validate(rule, NAMES)
+        nodes["three"]["next"] = "keep"
+        result = evaluate(rule, sample("后台熄火"), NAMES)
+        self.assertEqual(result["decision"], "keep")
+        self.assertEqual([s["target"] for s in result["path"] if "target" in s], ["1-2", "1-3"])
+
     def test_environment_branches_use_own_complete_three_card_sample(self):
         rule = plan()
         rule["nodes"]["boss"]["branches"][0]["next"] = "environment"

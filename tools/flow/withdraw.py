@@ -25,7 +25,10 @@ def ocr_node(text, roi, target, following, timeout=8000):
 
 def pipeline():
     return {
-        "Quit": node(QUIT, (0, 0, 115, 105), (58, 68), "Confirm"),
+        # 防：入场发牌动画中已显示退出图标，立即点击可能没有弹窗。
+        "Quit": {**node(QUIT, (0, 0, 115, 105), (58, 68), "Confirm"),
+                 "pre_wait_freezes": {"target": [375, 840, 480, 140], "time": 500,
+                                      "rate_limit": 100, "timeout": 2500}},
         "Confirm": ocr_node("放弃并结算", (550, 650, 450, 180), (769, 742), "Next", timeout=120000),
         "Next": ocr_node("下一步", STRIP, (960, 897), "Summary"),
         "Summary": node(PAGE, STRIP, PAGE_AT, "Damage"),

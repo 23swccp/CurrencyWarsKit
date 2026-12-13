@@ -49,6 +49,17 @@ def run(session, plan=None):
         return scene
     if scene["result"] != "success":
         return scene
+    # 防：投资策略结束后商店可能自动展开，先收起一次才能核对备战席。
+    if scene["screen"] == "备战" and scene["shop"] == "open":
+        # 防：观察期间停止服务，不再点击收起。
+        if session.stopping:
+            return {"result": "failed", "message": "服务正在停止"}
+        closed = session.shop("closed")
+        if closed["result"] != "success":
+            return closed
+        scene = session.observe()
+        if scene["result"] != "success":
+            return scene
     # 防：商店坐标只适用于商店收起且已识别的备战页。
     if scene["screen"] != "备战" or scene["shop"] != "closed":
         return {**scene, "result": "uncertain", "message": "自动购买需要完整备战观察"}
@@ -57,6 +68,9 @@ def run(session, plan=None):
     if space != "available":
         return {**scene, "result": "uncertain" if space == "unknown" else "success", "shop_status": space,
                 "message": "备战席空位待确认" if space == "unknown" else "备战席已满"}
+    # 防：重新观察期间停止服务，不再开店。
+    if session.stopping:
+        return {"result": "failed", "message": "服务正在停止"}
     shop = session.shop("open")
     while shop["result"] == "success":
         # 防：用户停止服务后不再购买或刷新。

@@ -63,6 +63,8 @@ class WithdrawTests(unittest.TestCase):
         self.assertEqual((result["result"], result["screen"]), ("success", "货币战争首页"))
         session.battle.begin.assert_called_once_with(result)
         self.assertEqual(run.call_args.args[1], "Quit")
+        wait = run.call_args.args[2]["Quit"]["pre_wait_freezes"]
+        self.assertLess(wait["time"], wait["timeout"])
         self.assertEqual(run.call_args.args[2]["Confirm"]["timeout"], 120000)
         session.save_image.assert_called_once_with("after")
 

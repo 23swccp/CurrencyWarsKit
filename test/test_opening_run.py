@@ -13,6 +13,7 @@ def plan(next_kind="affix"):
 
 def navigator(branch):
     nav = Mock()
+    nav.dismiss_adventure_intro.return_value = None
     nav.opening_start_page.return_value = {"result": "success", "screen": "货币战争首页", "screenshot": "home.png"}
     nav.run.side_effect = [{"result": "success", "screen": "首领信息"},
                            {"result": "success", "screen": "投资环境"},
@@ -21,7 +22,166 @@ def navigator(branch):
     return nav
 
 
+def stage_plan(kind="advance_1_3"):
+    data = plan()
+    data["nodes"]["judge"] = {"kind": kind, "next": "keep"}
+    return data
+
+
+def board(node):
+    return {"screen": "备战", "shop": "closed", "node": node, "result": "success"}
+
+
 class OpeningRunTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("flow.navigation.sleep"))
+
+    def test_shop_uses_default_environment_and_fresh_counts(self):
+        from test.test_auto_shop import board as bench, market
+        state = {**board("1-1"), **bench()}
+        for name, expected in (("白露", 0), (None, "otherwise")):
+            data = plan("shop")
+            data["nodes"]["judge"]["branches"][0].update(target="白露", quantity=1, refresh_limit=0)
+            data["nodes"]["judge"]["otherwise"] = "keep"
+            session, nav = Mock(stopping=False), navigator(0)
+            session.observe.return_value = state
+            session.shop.side_effect = [market(name), state]
+            session.buy_character.return_value = {"result": "success", "evidence": {}}
+            with patch("flow.opening_run.Navigator", return_value=nav):
+                result = run(session, data)
+            self.assertEqual(result["decision"], "keep")
+            self.assertEqual(result["path"][1]["exit"], expected)
+            self.assertEqual(result["path"][1]["bought"], int(name is not None))
+            nav.run.assert_called_with(option=1)
+            session.refresh_shop.assert_not_called()
+
+    def test_two_shops_start_independently_and_preserve_failure_path(self):
+        session, nav = Mock(stopping=False), navigator(0)
+        session.observe.return_value = board("1-1")
+        data = plan("shop")
+        data["nodes"]["judge"]["branches"][0].update(target="白露", quantity=1, refresh_limit=1, next="second")
+        data["nodes"]["second"] = {"kind": "shop", "branches": [
+            dict(mode="present", target="白露", quantity=1, refresh_limit=1, next="keep")], "otherwise": "restart"}
+        starts = []
+
+        def buy_once(session, state):
+            starts.append((state["bought"], state["refreshed"]))
+            if len(starts) == 1:
+                state.update(bought=1, refreshed=1)
+                return board("1-1")
+            return {"result": "uncertain", "message": "购买待确认"}
+
+        with patch("flow.opening_run.Navigator", return_value=nav), patch("flow.opening_run.shop", buy_once), \
+                patch("flow.opening_run.withdraw") as withdraw:
+            result = run(session, data)
+        self.assertEqual(starts, [(0, 0), (0, 0)])
+        self.assertEqual((result["result"], result["attempt"]), ("uncertain", 1))
+        self.assertEqual(result["path"][-1]["node"], "second")
+        self.assertEqual(result["shop_plan"]["bought"], 0)
+        withdraw.assert_not_called()
+
+    def test_shop_degradation_preserves_scene_instead_of_restarting(self):
+        session, nav = service.Session(1, "framepool"), navigator(0)
+        session.observe = Mock(return_value=board("1-1"))
+        data = plan("shop")
+        data["nodes"]["judge"]["branches"][0].update(target="白露", quantity=2, refresh_limit=3)
+
+        def degraded(session, state):
+            self.assertEqual((state["quantity"], state["refresh_limit"]), (2, 3))
+            state["degraded"] = [{"message": "刷新结果未确认"}]
+            return board("1-1")
+
+        with patch("flow.opening_run.Navigator", return_value=nav), patch("flow.opening_run.shop", degraded), \
+                patch("flow.opening_run.withdraw") as withdraw, self.assertLogs("cw", level="WARNING") as logs:
+            result = service.opening_run(session, {"plan": data})
+        self.assertEqual(result["result"], "uncertain")
+        self.assertTrue(any("刷商店待核对" in line for line in logs.output))
+        self.assertIn("刷新结果未确认", result["message"])
+        withdraw.assert_not_called()
+
+    def test_advance_to_three_and_judge_equipment_on_arrival(self):
+        session = Mock(stopping=False, synthesize_equipment=True)
+        session.observe.return_value = board("1-1")
+        data = stage_plan()
+        data["nodes"]["judge"]["next"] = "items"
+        data["nodes"]["items"] = {"kind": "equipment_owned", "branches": [
+            {"mode": "present", "target": "lucky_star", "next": "keep"}], "otherwise": "restart"}
+        starts = []
+
+        def advance(s, start_node):
+            self.assertFalse(s.synthesize_equipment)
+            starts.append(start_node)
+            return board("1-2") if len(starts) == 1 else {**board("1-3"), "inventory": {"a": {"id": "lucky_star"}}}
+
+        with patch("flow.opening_run.Navigator", return_value=navigator(0)), patch("flow.opening_run.advance", advance):
+            result = run(session, data)
+        self.assertEqual(starts, ["1-1", "1-2"])
+        self.assertEqual((result["decision"], result["node"]), ("keep", "1-3"))
+        self.assertEqual(result["path"][1], {"node": "judge", "target": "1-3", "exit": "next"})
+        self.assertTrue(session.synthesize_equipment)
+
+    def test_advance_to_two_resolves_strategy_without_fighting_target(self):
+        session = Mock(stopping=False, synthesize_equipment=True)
+        session.observe.return_value = board("1-1")
+        session.investment_strategy.return_value = board("1-2")
+        choice = {"result": "success", "screen": "投资策略", "options": [{}, {}, {}]}
+        with patch("flow.opening_run.Navigator", return_value=navigator(0)), \
+                patch("flow.opening_run.advance", return_value=choice) as advance:
+            result = run(session, stage_plan("advance_1_2"))
+        self.assertEqual((result["decision"], result["node"]), ("keep", "1-2"))
+        advance.assert_called_once_with(session, start_node="1-1")
+
+    def test_advance_checks_position_and_never_replays_stale_board(self):
+        for start, expected, calls in [("1-2", "success", 0), ("1-3", "uncertain", 0),
+                                       (None, "uncertain", 0), ("1-1", "uncertain", 1)]:
+            session = Mock(stopping=False, synthesize_equipment=True)
+            session.observe.return_value = board(start)
+            with patch("flow.opening_run.Navigator", return_value=navigator(0)), \
+                    patch("flow.opening_run.advance", return_value=board(start)) as advance:
+                result = run(session, stage_plan("advance_1_2"))
+            self.assertEqual((result["result"], advance.call_count), (expected, calls))
+            self.assertTrue(session.synthesize_equipment)
+
+    def test_advance_preserves_target_entry_and_stops_on_unread_or_repeated_stage(self):
+        for screen in ("选择主角", "幕后茶歇"):
+            entry = {**board("1-2"), "screen": screen, "stage": "entry"}
+            for after, expected in [(entry, "success"), (dict(entry, node="1-4"), "uncertain"),
+                                    ({"screen": "备战", "result": "success"}, "uncertain")]:
+                session = Mock(stopping=False, synthesize_equipment=True)
+                session.observe.return_value = board("1-1")
+                with patch("flow.opening_run.Navigator", return_value=navigator(0)), \
+                        patch("flow.opening_run.advance", return_value=after) as advance:
+                    result = run(session, stage_plan("advance_1_2"))
+                self.assertEqual(result["result"], expected)
+                advance.assert_called_once()
+                session.protagonist_action.assert_not_called()
+                session.tea_break_action.assert_not_called()
+            with patch("flow.opening_run.Navigator", return_value=navigator(0)), \
+                    patch("flow.opening_run.advance", side_effect=[entry, entry]):
+                self.assertEqual(run(session, stage_plan())["result"], "uncertain")
+
+    def test_advance_restores_synthesis_after_exception(self):
+        session = Mock(stopping=False, synthesize_equipment=True)
+        session.observe.return_value = board("1-1")
+        with patch("flow.opening_run.Navigator", return_value=navigator(0)), \
+                patch("flow.opening_run.advance", side_effect=RuntimeError("截图失败")), \
+                self.assertRaisesRegex(RuntimeError, "截图失败"):
+            run(session, stage_plan())
+        self.assertTrue(session.synthesize_equipment)
+
+    def test_stop_during_advance_never_starts_second_fight(self):
+        session = Mock(stopping=False, synthesize_equipment=True)
+        session.observe.return_value = board("1-1")
+        def stop(*args, **kwargs):
+            session.stopping = True
+            return board("1-2")
+        with patch("flow.opening_run.Navigator", return_value=navigator(0)), \
+                patch("flow.opening_run.advance", side_effect=stop) as advance:
+            result = run(session, stage_plan())
+        advance.assert_called_once()
+        self.assertEqual(result["result"], "failed")
+        self.assertTrue(session.synthesize_equipment)
+
     def test_service_route_serializes_running_plan(self):
         session = Mock()
         session.run.side_effect = lambda name, action: action()

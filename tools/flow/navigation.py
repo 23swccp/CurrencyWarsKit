@@ -29,6 +29,37 @@ HOME_START_ATTEMPTS = 3
 MODE_BUTTON_ATTEMPTS = 3
 
 
+def observe_entry(session, navigator):
+    """入场动画后独立检查奇遇遮挡，限定完整观察次数。"""
+    sleep(1.5)
+    dismissed = False
+    for attempt in range(3):
+        # 防：等待入场时停止服务，不再观察或关闭介绍。
+        if session.stopping:
+            return {"result": "failed", "message": "服务正在停止"}
+        scene = session.observe()
+        if scene["result"] == "failed":
+            return scene
+        if session.stopping:
+            return {"result": "failed", "message": "服务正在停止"}
+        # 防：介绍遮挡槽位时仍可能读出备战标题和金币。
+        if not dismissed:
+            intro = navigator.dismiss_adventure_intro()
+            if intro is not None:
+                if intro["result"] != "success":
+                    return intro
+                # 防：关闭介绍期间停止服务，不再重新观察。
+                if session.stopping:
+                    return {"result": "failed", "message": "服务正在停止"}
+                dismissed = True
+                scene = session.observe()
+        if scene["result"] != "uncertain" or scene["screen"] not in {"备战", "未知"}:
+            return scene
+        if attempt < 2:
+            sleep(0.5)
+    return scene
+
+
 class NavigationStopped(RuntimeError):
     def __init__(self, result):
         super().__init__(result["message"])
@@ -322,7 +353,7 @@ class Navigator:
         while True:
             result = recognize(image, self.read, self.equipment)
             if all("unknown" not in option for option in result["options"]):
-                return {**self.session.save_image(image), **result}
+                return {**self.session.save_image(image), **result, "result": "success"}
             # 防：标题先于卡片出现（实机），继续截图直到 8 秒。
             if monotonic() >= deadline:
                 self.timeout("未能读全投资环境卡片文字")
@@ -398,12 +429,14 @@ class Navigator:
                         "message": f"首领词条命中第 {index + 1} 条条件"}
         return {**result, "result": "success", "branch": "otherwise", "message": "首领词条走其他情况"}
 
-    def dismiss_adventure_intro(self):
-        image = self.capture_image()
+    def adventure_visible(self, image):
         title = self.texts(image, (700, 450, 250, 70))
         prompt = self.texts(image, (820, 680, 300, 65))
-        if not any("本局奇遇" in "".join(text.split()) for text in title) or not any(
-                "点击空白处继续" in "".join(text.split()) for text in prompt):
+        return any("本局奇遇" in "".join(text.split()) for text in title) and any(
+            "点击空白处继续" in "".join(text.split()) for text in prompt)
+
+    def dismiss_adventure_intro(self):
+        if not self.adventure_visible(self.capture_image()):
             return None
         # 防：识别介绍期间收到停止请求，不再关闭弹窗。
         if self.session.stopping:
@@ -412,7 +445,7 @@ class Navigator:
         pipeline = {task: {"recognition": {"type": "OCR", "param": {
             "expected": ["点击空白处继续"], "roi": [820, 680, 300, 65]}},
             "action": {"type": "Click", "param": {"target": [960, 705, 1, 1]}},
-            "post_delay": 300, "timeout": 8000, "next": ["AdventurePreparation"]},
+            "post_delay": 800, "timeout": 8000, "next": ["AdventurePreparation"]},
             "AdventurePreparation": {"recognition": {"type": "OCR", "param": {
                 "expected": ["备战阶段"], "roi": [390, 20, 150, 75]}}}}
         self.clicked = True
@@ -423,6 +456,10 @@ class Navigator:
             nodes = [(node.name, node.completed) for node in detail.nodes] if detail else None
             return {**self.session.capture(), "result": "uncertain",
                     "message": f"奇遇介绍关闭待确认：{task}，节点：{nodes}"}
+        image = self.capture_image()
+        # 防：介绍背后的备战标题可命中到达节点，必须核对介绍已消失。
+        if self.adventure_visible(image):
+            return {**self.session.save_image(image), "result": "uncertain", "message": "关闭后仍显示本局奇遇介绍"}
         return {"result": "success"}
 
     def refresh_environment_count(self, image):
@@ -560,9 +597,18 @@ class Navigator:
                         "message": "已选择蓝海，随机环境页面待确认，请勿重复选择"}
             # 防：实机随机环境文字先于确认按钮生效，揭示后立即点击未进入备战。
             sleep(3)
-            task = "ConfirmRandomEnvironment"
+            # 防：等待揭示期间停止服务，不再点卡和确认。
+            if self.session.stopping:
+                return {"result": "failed", "message": "服务正在停止", "input_sent": True}
+            task = "SelectRandomEnvironment"
             pipeline = {
-                task: {"recognition": {"type": "OCR", "param": {"expected": ["确认"],
+                "RandomEnvironmentHeader": {"recognition": {"type": "OCR", "param": {
+                    "expected": ["投资环境"], "roi": [850, 65, 240, 75]}}},
+                task: {"recognition": {"type": "And", "param": {
+                           "all_of": ["RandomEnvironmentHeader", "ConfirmRandomEnvironment"]}},
+                       "action": {"type": "Click", "param": {"target": [960, 390, 1, 1]}},
+                       "post_delay": 600, "timeout": 8000, "next": ["ConfirmRandomEnvironment"]},
+                "ConfirmRandomEnvironment": {"recognition": {"type": "OCR", "param": {"expected": ["确认"],
                          "roi": list(REVEAL_CONFIRM)}},
                        "action": {"type": "Click", "param": {"target": [960, 984, 1, 1]}},
                        "post_delay": 300, "timeout": 8000, "next": ["RandomEnvironmentArrived"]},

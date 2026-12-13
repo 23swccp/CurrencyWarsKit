@@ -326,6 +326,7 @@ class NavigationTests(unittest.TestCase):
                 {"options": [{"unknown": True}] * 3},
                 {"options": [{}, {}, {"unknown": True}]}, ready]) as recognize:
             result = nav.read_environment("title-frame")
+        self.assertEqual(result["result"], "success")
         self.assertEqual(result["options"], ready["options"])
         self.assertEqual([args.args[0] for args in recognize.call_args_list],
                          ["title-frame", "partial-frame", "ready-frame"])
@@ -344,6 +345,7 @@ class NavigationTests(unittest.TestCase):
             from flow.navigation import NavigationStopped
             with self.assertRaises(NavigationStopped) as stopped:
                 nav.read_environment("title-frame")
+        self.assertEqual(stopped.exception.result["result"], "uncertain")
         self.assertEqual(stopped.exception.result["screen"], "模式选择")
         nav.texts.assert_called_once_with("new-frame", (35, 55, 1850, 980))
         nav.session.save_image.assert_called_once_with("new-frame")
@@ -433,13 +435,23 @@ class NavigationTests(unittest.TestCase):
     def test_adventure_intro_is_confirmed_before_pipeline(self):
         nav = self.navigator([])
         nav.tasker = Mock()
-        nav.texts.side_effect = [["本局奇遇"], ["点击空白处继续"]]
+        nav.texts.side_effect = [["本局奇遇"], ["点击空白处继续"], [], []]
         job = Mock(succeeded=True)
         with patch("flow.navigation.run_pipeline", return_value=job) as run:
             result = nav.dismiss_adventure_intro()
         self.assertEqual(result["result"], "success")
         self.assertEqual(run.call_args.args[1], "DismissAdventureIntro")
         self.assertEqual(run.call_args.args[2]["DismissAdventureIntro"]["timeout"], 8000)
+
+    def test_adventure_still_visible_despite_board_title(self):
+        nav = self.navigator([])
+        nav.tasker = Mock()
+        nav.texts.side_effect = [["本局奇遇"], ["点击空白处继续"]] * 2
+        with patch("flow.navigation.run_pipeline", return_value=Mock(succeeded=True)) as run:
+            result = nav.dismiss_adventure_intro()
+        self.assertEqual(result["result"], "uncertain")
+        self.assertIn("本局奇遇", result["message"])
+        run.assert_called_once()
 
     def test_other_screen_does_not_dismiss_adventure_intro(self):
         nav = self.navigator([])
@@ -773,7 +785,7 @@ class NavigationTests(unittest.TestCase):
         class Replay(ImageController):
             def __init__(self):
                 super().__init__(frame("blue-sea-menu"))
-                self.frames = iter(("blue-sea-menu", "random-reveal", "intro"))
+                self.frames = iter(("blue-sea-menu", "random-reveal", "random-reveal", "intro"))
                 self.clicks = []
 
             def click(self, x, y):
@@ -787,7 +799,7 @@ class NavigationTests(unittest.TestCase):
             def touch_up(self, contact):
                 return True
 
-        session = Mock()
+        session = Mock(stopping=False)
         session.controller = Replay()
         self.assertTrue(session.controller.set_screenshot_use_raw_size(True))
         self.assertTrue(session.controller.post_connection().wait().succeeded)
@@ -797,7 +809,7 @@ class NavigationTests(unittest.TestCase):
             result = nav.run(1)
         self.assertTrue(result["pipeline"]["succeeded"], result)
         self.assertIn("特权阶级", result["random_environment"])
-        self.assertEqual(session.controller.clicks, [(440, 530), (960, 984), (960, 984)])
+        self.assertEqual(session.controller.clicks, [(440, 530), (960, 984), (960, 390), (960, 984)])
 
 
 if __name__ == "__main__":

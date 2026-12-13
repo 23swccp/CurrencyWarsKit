@@ -1,9 +1,12 @@
 """从首页执行节点式开局方案。"""
 
+from flow.auto_advance import run as advance
+from flow.auto_shop import run as shop
 from flow.auto_choice import resolve
-from flow.navigation import Navigator
+from flow.checkpoint import checkpoint
+from flow.navigation import Navigator, observe_entry
 from flow.opening_live import judge
-from flow.opening_rules import normalize
+from flow.opening_rules import shop_exit, ADVANCE_TARGETS, normalize
 from flow.withdraw import withdraw
 import service_log
 from time import sleep
@@ -15,6 +18,58 @@ def branch_for_names(branches, names):
         if (normalize(branch["target"]) in observed) == (branch["mode"] == "present"):
             return index
     return "otherwise"
+
+
+def advance_to(session, scene, target):
+    destination = tuple(map(int, target.split("-")))
+    previous = session.synthesize_equipment
+    # 防：刷开局时自动合成会消耗后续装备条件需要的基础装备。
+    session.synthesize_equipment = False
+    previous_step = None
+    try:
+        while not session.stopping:
+            scene = resolve(session, scene, stop_at_entry=True)
+            if scene["result"] != "success":
+                return scene
+            decision, message = checkpoint(scene, destination, 0)
+            if decision == "success":
+                return scene
+            if decision != "advance":
+                return {**scene, "result": "uncertain", "message": message}
+            if session.stopping:
+                break
+            # 防：战后截图可能停留在原帧；同关首次出现主角或茶歇入口仍需交给备战流程。
+            step = (scene["node"], scene["screen"])
+            if previous_step and (step == previous_step or
+                                  (step[0] == previous_step[0] and step[1] == "备战")):
+                return {**scene, "result": "uncertain", "message": f"推进后仍在 {step[0]}，请核对当前关卡"}
+            previous_step = step
+            scene = advance(session, start_node=scene["node"])
+        return {"result": "failed", "message": "服务正在停止"}
+    finally:
+        session.synthesize_equipment = previous
+
+
+def shop_step(session, order, step):
+    state = {"character": order["target"], "quantity": order["quantity"], "refresh_limit": order["refresh_limit"],
+             "bought": 0, "refreshed": 0, "purchases": []}
+    result = shop(session, state)
+    step.update(character=state["character"], bought=state["bought"], refreshed=state["refreshed"])
+    if result["result"] != "success":
+        return {**result, "shop_plan": state}
+    # 防：刷新结果或购买条件漏读时，不将待核对的购买判为未买够后重开。
+    if state.get("degraded"):
+        return {**result, "result": "uncertain", "shop_plan": state,
+                "message": f"刷商店待核对：{state['degraded'][-1]['message']}"}
+    if session.stopping:
+        return {"result": "failed", "message": "服务正在停止"}
+    scene = session.observe()
+    # 防：收店回执不含完整槽位，后续判断必须使用新备战画面。
+    if scene["result"] != "success":
+        return {**scene, "shop_plan": state}
+    if scene["screen"] != "备战" or scene["shop"] != "closed":
+        return {**scene, "result": "uncertain", "shop_plan": state, "message": "刷商店后未确认收起的备战页面"}
+    return {**scene, "branch": shop_exit(order, state["bought"])}
 
 
 def run(session, plan):
@@ -55,20 +110,7 @@ def run(session, plan):
                 return selected
             if not selected.get("input_sent") or ("pipeline" in selected and not selected["pipeline"]["succeeded"]):
                 return {**selected, "result": "uncertain"}
-            # 防：环境选择期间用户停止服务，不再观察或关闭介绍。
-            if session.stopping:
-                return {"result": "failed", "screen": "投资环境", "message": "服务正在停止"}
-            result = session.observe()
-            if result["result"] != "success" or result["screen"] != "备战" or result["shop"] != "closed":
-                # 防：确认备战期间停止服务，不再关闭介绍。
-                if session.stopping:
-                    return {"result": "failed", "message": "服务正在停止"}
-                intro = navigator.dismiss_adventure_intro()
-                if intro is not None:
-                    if intro["result"] != "success":
-                        return intro
-                    result = session.observe()
-            return result
+            return observe_entry(session, navigator)
 
         def board(current):
             if current["screen"] == "首领信息":
@@ -85,6 +127,15 @@ def run(session, plan):
             kind = node["kind"]
             if not forced_restart:
                 path.append({"node": node_id})
+            if kind in ADVANCE_TARGETS:
+                target = ADVANCE_TARGETS[kind]
+                path[-1]["target"] = target
+                scene = advance_to(session, board(scene), target)
+                if scene["result"] != "success":
+                    return {**scene, "attempt": attempt, "path": path}
+                path[-1]["exit"] = "next"
+                node_id = node["next"]
+                continue
             if kind == "keep":
                 if scene["result"] != "success":
                     return {**scene, "result": "uncertain", "attempt": attempt, "path": path,
@@ -157,7 +208,7 @@ def run(session, plan):
                             return {**scene, "attempt": attempt, "path": path}
                         if scene["result"] != "success" or scene["screen"] != "备战" or scene["shop"] != "closed":
                             return {**scene, "result": "uncertain", "attempt": attempt, "path": path,
-                                    "message": "选择投资环境后备战待确认"}
+                                    "message": scene.get("message", "选择投资环境后备战待确认")}
                         result = {**result, "result": "success", "branch": index}
                     else:
                         result = {**result, "result": "uncertain"}
@@ -183,18 +234,22 @@ def run(session, plan):
                 if scene["screen"] != "备战":
                     return {**scene, "result": "uncertain", "attempt": attempt, "path": path,
                             "message": "未确认备战页面"}
-                result = judge(scene, kind, node["branches"])
-                for _ in range(2):
-                    # 防：槽位或库存漏读时，用新截图重读当前页面。
-                    if result["result"] != "uncertain" or session.stopping:
-                        break
-                    sleep(0.3)
-                    observed = session.observe()
-                    if observed["result"] != "success" or observed["screen"] != "备战":
-                        return {**observed, "result": "uncertain" if observed["result"] == "success" else observed["result"],
-                                "attempt": attempt, "path": path}
-                    scene = observed
+                if kind == "shop":
+                    result = shop_step(session, node["branches"][0], path[-1])
+                    scene = result
+                else:
                     result = judge(scene, kind, node["branches"])
+                    for _ in range(2):
+                        # 防：槽位或库存漏读时，用新截图重读当前页面。
+                        if result["result"] != "uncertain" or session.stopping:
+                            break
+                        sleep(0.3)
+                        observed = session.observe()
+                        if observed["result"] != "success" or observed["screen"] != "备战":
+                            return {**observed, "result": "uncertain" if observed["result"] == "success" else observed["result"],
+                                    "attempt": attempt, "path": path}
+                        scene = observed
+                        result = judge(scene, kind, node["branches"])
             # 防：节点判断期间收到停止请求，不再选择下一分支。
             if session.stopping:
                 return {"result": "failed", "message": "服务正在停止", "attempt": attempt, "path": path}
