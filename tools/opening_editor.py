@@ -50,6 +50,17 @@ CONDITION_CARD_STYLE = """
 """
 JUDGMENTS_MENU = ("affix", "environment_select", "partner", "shop", "character_owned", "equipment_owned")
 NEXT_KINDS = (*JUDGMENTS_MENU, "branch", *ADVANCE_TARGETS, "keep", "restart")
+PREPARATION_CHOICES = ("shop", "character_owned", "equipment_owned")
+RECOMMENDED_NEXT = {
+    "start": ("affix",),
+    "affix": ("partner",),
+    "partner": ("environment_select",),
+    "environment": ("environment_select",),
+    "environment_select": PREPARATION_CHOICES,
+    **{kind: PREPARATION_CHOICES for kind in ADVANCE_TARGETS},
+    "shop": ("character_owned", "equipment_owned"),
+    "character_owned": ("equipment_owned",),
+}
 NODE_DESCRIPTIONS = {
     **{kind: "蓝色输出可拖到逻辑门或条件分支。选中蓝线可断开。" for kind in logic.DATA},
     "branch": "连接一个蓝色布尔输入。无法判断未接线时自动重开。",
@@ -1451,8 +1462,11 @@ class Editor(QMainWindow):
             return
         muted = muted_next_kinds(node["kind"], port)
         menu = NextMenu(self)
-        add = {menu.add_target("新建 " + LABELS[kind], kind in muted): kind
-               for kind in NEXT_KINDS}
+        recommended = RECOMMENDED_NEXT.get(node["kind"], ())
+        add = {}
+        for kind in NEXT_KINDS:
+            star = "  ★" if kind in recommended else ""
+            add[menu.add_target("新建 " + LABELS[kind] + star, kind in muted)] = kind
         choices = NextMenu("连接已有节点", menu)
         menu.addMenu(choices)
         links = {}

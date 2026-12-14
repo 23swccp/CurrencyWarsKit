@@ -1208,6 +1208,32 @@ class GuiTests(unittest.TestCase):
             editor.port_menu("boss", 0, QPoint())
         self.assertEqual(editor.nodes["boss"]["branches"][0]["next"], "partner")
 
+    def test_next_menu_stars_only_suggested_new_steps(self):
+        from PySide6.QtCore import QPoint
+        from opening_editor import LABELS, NEXT_KINDS, NextMenu, exits
+        self.load_legacy_affix_plan()
+        editor = self.window.opening_editor
+
+        def inspect(menu, position):
+            items = menu.actions()[:len(NEXT_KINDS)]
+            self.assertEqual([a.text() for a in items],
+                             ["新建 " + LABELS[k] + ("  ★" if k in expected else "") for k in NEXT_KINDS])
+            self.assertFalse(any(a.property("muted") and "★" in a.text() for a in items))
+            links = next(a.menu() for a in menu.actions() if a.menu())
+            self.assertFalse(any("★" in a.text() for a in links.actions()))
+
+        with patch.object(NextMenu, "exec", inspect):
+            for source, expected in [
+                ("start", ["affix"]), ("affix", ["partner"]), ("partner", ["environment_select"]),
+                ("environment", ["environment_select"]),
+                ("environment_select", ["shop", "character_owned", "equipment_owned"]),
+                ("advance_1_2", ["shop", "character_owned", "equipment_owned"]),
+                ("shop", ["character_owned", "equipment_owned"]),
+                ("character_owned", ["equipment_owned"]), ("equipment_owned", []), ("branch", []),
+            ]:
+                key = editor.create_node(source, QPoint()) if source != "start" else "start"
+                editor.port_menu(key, exits(editor.nodes[key])[0][0], QPoint())
+
     def test_next_menu_marks_previous_pages_and_respects_environment_exit(self):
         from opening_editor import muted_next_kinds
         self.assertFalse(muted_next_kinds("start", "next"))
@@ -2203,6 +2229,41 @@ class GuiTests(unittest.TestCase):
             self.app.processEvents()
         add.assert_called_once_with()
         self.assertEqual(editor.selected(), "affix")
+
+    def test_closing_after_adding_starred_step_still_asks_after_autosave(self):
+        from PySide6.QtCore import QPoint, QTimer
+        from PySide6.QtTest import QSignalSpy
+        from opening_editor import NextMenu
+        self.window.show_opening_editor()
+        editor = self.window.opening_editor
+
+        def choose(menu, position):
+            return next(a for a in menu.actions() if a.text().endswith("★"))
+
+        timer = self.window.library.timer
+        timer.setInterval(50)
+        with patch.object(NextMenu, "exec", choose):
+            editor.port_menu("start", "next", QPoint())
+        self.assertEqual(editor.nodes[editor.nodes["start"]["next"]]["kind"], "affix")
+        self.assertTrue(timer.isActive())
+        self.assertTrue(QSignalSpy(timer.timeout).wait(2500))
+        self.assertTrue(self.window.library.draft.exists())
+        prompts = []
+
+        def cancel():
+            dialog = self.app.activeModalWidget()
+            if isinstance(dialog, QMessageBox):
+                prompts.append(dialog.text())
+                dialog.button(QMessageBox.StandardButton.Cancel).click()
+
+        QTimer.singleShot(0, self.window, cancel)
+        self.assertFalse(self.window.close())
+        self.assertEqual(prompts, ["要保存当前方案吗？"])
+        self.assertTrue(self.window.library.draft.exists())
+        editor.undo()
+        with patch("opening_editor.QMessageBox.question") as question:
+            self.assertTrue(self.window.close())
+            question.assert_not_called()
 
     def test_closing_main_window_honors_editor_draft(self):
         self.window.show_opening_editor()
