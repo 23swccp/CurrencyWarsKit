@@ -270,6 +270,160 @@ class GuiTests(unittest.TestCase):
         self.window.release_controls("opening-run")
         self.assertFalse(path.exists())
 
+    def stats_setup(self):
+        from flow.opening_stats import empty, record
+        from plan_library import write_json
+        editor = self.window.opening_editor
+        path = self.root / "demo.json"
+        plan = {"version": 1, "name": "测试", "nodes": {
+            "start": {"kind": "start", "next": "keep"}, "keep": {"kind": "keep"}}}
+        write_json(path, plan)
+        editor.open(path)
+        self.window.run_paths = [path]
+        batch = empty(plan)
+        batch.update(attempts=1, kept=1, elapsed_ms=1250)
+        record(batch, "start", 1250, ["next"])
+        return editor, path, batch
+
+    def test_saved_statistics_reject_invalid_counts_and_ignore_changed_plan(self):
+        from flow.opening_stats import empty, saved
+        plan = {"nodes": {"start": {"kind": "start"}}}
+        stats = empty(plan)
+        for change in ({"attempts": True}, {"last": {}},
+                       {"nodes": {"start": {"visits": 0, "elapsed_ms": 0, "exits": {}}}}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "刷取统计格式错误"):
+                saved(dict(plan, statistics={**stats, **change}))
+        self.assertIsNone(saved(dict(plan, statistics=dict(stats, signature="old"))))
+
+    def test_stats_poll_merge_rotation_and_save(self):
+        from unittest.mock import Mock
+        from PySide6.QtNetwork import QNetworkReply
+        from flow.opening_rules import read_json
+        editor, path, batch = self.stats_setup()
+        self.window.run_paths = [path, path]
+        reply = Mock()
+        reply.error.return_value = QNetworkReply.NetworkError.NoError
+        reply.readAll.return_value = json.dumps({"opening_progress": [batch, batch]}).encode()
+        self.window.progress_timer.start()
+        self.window.progress_reply = reply
+        self.window.read_progress()
+        self.window.progress_timer.stop()
+        self.assertIn("2 次 · 1.25s", editor.cards["start"].badge.text())
+        self.assertNotIn("statistics", read_json(path))
+        self.window.update_statistics([batch, batch], "已保留")
+        self.assertFalse(editor.dirty)
+        editor.open(path)
+        self.assertEqual(editor.statistics["attempts"], 2)
+        editor.name.setText("新名字")
+        editor.nodes["start"]["position"] = [33, 44]
+        self.assertTrue(editor.save())
+        self.assertEqual(read_json(path)["statistics"]["attempts"], 2)
+        editor.nodes["keep"]["kind"] = "restart"
+        editor.changed()
+        self.assertEqual(editor.cards["start"].badge.text(), "")
+        self.assertTrue(editor.save())
+        self.assertNotIn("statistics", read_json(path))
+
+    def test_live_http_poll_does_not_count_snapshot_twice(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from threading import Thread
+        from PySide6.QtCore import QEventLoop, QTimer
+        editor, path, batch = self.stats_setup()
+        batch.update(kept=0, restarts=1)
+        calls = []
+
+        class Status(BaseHTTPRequestHandler):
+            def do_POST(self):
+                calls.append(self.path)
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"opening_progress": [batch]}).encode())
+
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Status) as server:
+            worker = Thread(target=server.serve_forever, args=(0.05,))
+            worker.start()
+            self.window.service_port = server.server_port
+            self.window.progress_timer.start(10000)
+            try:
+                for _ in range(2):
+                    loop = QEventLoop()
+                    self.window.poll_progress()
+                    self.window.progress_reply.finished.connect(loop.quit)
+                    QTimer.singleShot(3000, loop, loop.quit)
+                    loop.exec()
+                    self.assertEqual(editor.live_stats["attempts"], 1)
+            finally:
+                self.window.progress_timer.stop()
+                server.shutdown()
+                worker.join()
+        self.assertEqual(calls, ["/status", "/status"])
+        self.window.update_statistics([batch], "已停止")
+        self.assertEqual(editor.statistics["attempts"], 1)
+
+    def test_stats_draft_saved_and_write_error_reported(self):
+        from flow.opening_rules import read_json
+        editor, path, batch = self.stats_setup()
+        original = path.read_bytes()
+        with patch("gui.write_json", side_effect=OSError("只读")), self.assertLogs("cw.gui", "ERROR") as logs:
+            message = self.window.update_statistics([batch], "已保留")
+        self.assertIn("统计未保存", message)
+        self.assertIn("只读", logs.output[0])
+        self.assertEqual(original, path.read_bytes())
+        editor.load_plan(editor.plan, None)
+        self.window.start_opening()
+        self.window.update_statistics([batch], "已保留")
+        self.window.release_controls("opening-run")
+        self.assertTrue(editor.dirty)
+        self.assertTrue(editor.save())
+        self.assertEqual(read_json(editor.path)["statistics"]["kept"], 1)
+
+    def test_notify_success_error_stop_and_mute(self):
+        from unittest.mock import Mock
+        editor, path, batch = self.stats_setup()
+        with patch("gui.QSystemTrayIcon.isSystemTrayAvailable", return_value=True), patch(
+                "gui.QSystemTrayIcon.supportsMessages", return_value=True), patch.object(
+                self.window.tray, "show"), patch.object(self.window.tray, "showMessage") as toast, patch(
+                "gui.winsound.MessageBeep") as beep, patch("gui.QMessageBox.information"), patch(
+                "gui.QMessageBox.warning"), self.assertLogs("cw.gui", "WARNING"):
+            for data in (dict(result="success", statistics=[batch]), dict(result="uncertain", message="未读全"),
+                         dict(result="failed", reason="stopping")):
+                process = Mock()
+                process.readAllStandardOutput.return_value = json.dumps(data).encode()
+                process.readAllStandardError.return_value = b""
+                self.window.processes["opening-run"] = process
+                self.window.finished("opening-run", 0)
+            self.window.preferences.setValue("desktop", False)
+            self.window.preferences.setValue("sound", False)
+            self.window.notify("刷取完成", "静音")
+            self.assertEqual([call.args[0] for call in toast.call_args_list], ["刷取完成", "刷取未完成"])
+            self.assertEqual(beep.call_count, 2)
+
+    def test_stats_branch_counts_and_unknown_values(self):
+        from test_logic import plan
+        from flow.opening_stats import empty, record
+        editor = self.window.opening_editor
+        editor.load_plan(plan(), None)
+        stats = empty(editor.plan)
+        record(stats, "check", 2400, ["unknown"])
+        record(stats, "gate", 0, ["unknown"])
+        editor.statistics = stats
+        editor.show_counts()
+        self.assertIn("1 次", editor.cards["check"].rows["unknown"][0].text())
+        self.assertIn("100.0%", editor.cards["check"].toolTip())
+        self.assertIn("？1", editor.cards["gate"].badge.text())
+
+    def test_notification_failure_logs_reason(self):
+        with patch("gui.QSystemTrayIcon.isSystemTrayAvailable", return_value=False), patch(
+                "gui.winsound.MessageBeep", side_effect=RuntimeError("音频不可用")), self.assertLogs(
+                "cw.gui", "WARNING") as logs:
+            self.window.notify("刷取完成", "测试")
+        self.assertIn("系统托盘", logs.output[0])
+        self.assertIn("音频不可用", logs.output[1])
+
     def test_start_opening_rejects_unconnected_plan(self):
         with patch("gui.QMessageBox.warning") as warning:
             self.window.start_opening()
@@ -2622,6 +2776,38 @@ class GuiTests(unittest.TestCase):
         for _ in range(100):
             wheel(-120)
         self.assertAlmostEqual(canvas.transform().m11(), canvas.minimum_scale)
+
+    def test_overview_enlarges_text_without_moving_ports_or_covering_stats(self):
+        from test_logic import plan
+        from flow.opening_stats import empty, record
+        editor = self.window.opening_editor
+        scheme = plan()
+        scheme["nodes"]["gate"].update(kind="count", threshold=1, op="ge")
+        editor.load_plan(scheme, None)
+        stats = empty(editor.plan)
+        record(stats, "check", 3100, ["yes"])
+        editor.statistics = stats
+        editor.show_counts()
+        canvas = editor.canvas
+        canvas.zoom(1 / canvas.transform().m11())
+        card = editor.cards["check"]
+        row = card.rows["yes"][0]
+        original = row.sceneBoundingRect()
+        port = card.ports["yes"].scenePos()
+        canvas.zoom(0.4)
+        self.assertGreater(row.sceneBoundingRect().height(), original.height() * 1.4)
+        self.assertEqual(port, card.ports["yes"].scenePos())
+        gate = editor.cards["gate"]
+        self.assertFalse(gate.caption.sceneBoundingRect().intersects(gate.badge.sceneBoundingRect()))
+        self.assertLess(row.sceneBoundingRect().bottom(), card.rows["no"][0].sceneBoundingRect().top())
+        for item in editor.cards.values():
+            self.assertFalse(item.heading.sceneBoundingRect().intersects(item.badge.sceneBoundingRect()))
+        editor.rebuild()
+        row = editor.cards["check"].rows["yes"][0]
+        self.assertGreater(row.scale(), 1)
+        editor.zoom_label.click()
+        self.assertEqual(row.sceneBoundingRect(), original)
+        self.assertFalse(editor.dirty)
 
     def test_fit_keeps_wide_plan_inside_the_viewport(self):
         self.window.show_opening_editor()

@@ -1,19 +1,29 @@
 """货币战争刷开局桌面界面。"""
 import ctypes
 from ctypes import wintypes
+from datetime import datetime
 import json
 import logging
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import winsound
 
-from PySide6.QtCore import QPointF, Qt, QProcess
+from PySide6.QtCore import QPointF, Qt, QProcess, QSettings, QThreadPool, QTimer, QUrl, Slot
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkProxy, QNetworkReply
 from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QDialog, QFileDialog, QListWidget,
-                               QMainWindow, QMessageBox, QPushButton, QVBoxLayout, QWidget)
+                               QMainWindow, QMessageBox, QPushButton, QSystemTrayIcon, QVBoxLayout, QWidget)
 
+from flow import opening_stats
+from flow.opening_rules import read_json
 from gui_style import DARK_STYLE
+from mail_notify import Delivery, compose
+from weixin_notify import WeixinDialog
+from weixin_remote import Commands, milliseconds
+from notification_settings import NotificationSettings, load_account, local_enabled
+from plan_library import write_json
 
 ROOT = Path(__file__).resolve().parent.parent
 CLI = ROOT / "tools" / "cw.py"
@@ -47,7 +57,25 @@ class Window(QMainWindow):
         self.processes = {}
         self.pending_game_action = None
         self.opening_plan_path = None
+        self.run_paths = []
+        self.preferences = QSettings(str(workspace_root / "tools/.runtime/gui/notifications.ini"),
+                                     QSettings.Format.IniFormat)
+        self.network = QNetworkAccessManager(self)
+        self.network.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
+        self.progress_timer = QTimer(self)
+        self.progress_timer.setInterval(3000)
+        self.progress_timer.timeout.connect(self.poll_progress)
+        self.progress_reply = None
+        self.tray = QSystemTrayIcon(self.windowIcon(), self)
+        self.tray.setToolTip("CurrencyWarsKit")
+        self.tray.messageClicked.connect(self.showNormal)
         self.build_ui(workspace_root)
+        self.weixin = WeixinDialog(Path(self.preferences.fileName()).parent, self)
+        self.weixin.failed.connect(self.opening_editor.status.setText)
+        self.remote = Commands(self)
+        self.weixin.listener.command.connect(self.remote.handle)
+        self.weixin.listener.disabled.connect(self.remote.reset)
+        self.weixin.restore()
         self.run_cli("status", ["status"])
 
     def build_ui(self, workspace_root):
@@ -115,6 +143,9 @@ class Window(QMainWindow):
         edit_menu.aboutToShow.connect(update_edit_menu)
         tools_menu = self.menuBar().addMenu("工具(&T)")
         tools_menu.addAction(self.opening_editor.preview_action)
+        tools_menu.addAction("刷取统计…", self.show_statistics)
+        tools_menu.addAction("通知设置…", self.notification_settings)
+        tools_menu.addAction("微信通知…", lambda: self.weixin.exec())
         self.rotate_action = tools_menu.addAction("轮换运行…", self.rotate_openings)
         tools_menu.addSeparator()
         self.stop_action = tools_menu.addAction("停止服务", self.stop_button.click)
@@ -129,6 +160,147 @@ class Window(QMainWindow):
         QMenuBar::item:selected { background: #3b4250; border-radius: 4px; }
         """)
 
+    def show_statistics(self):
+        stats = self.opening_editor.current_stats()
+        text = "当前方案还没有刷取记录。"
+        if stats:
+            text = "累计  " + opening_stats.summary(stats)
+            if "last" in stats:
+                last = stats["last"]
+                text += f"\n\n最近一次 · {last['time']} · {last['result']}\n{last['summary']}"
+        QMessageBox.information(self, "刷取统计", text)
+
+    def notification_settings(self):
+        dialog = NotificationSettings(self)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def notify(self, title, message, warning=False, screenshot=None):
+        if local_enabled(self.preferences, "desktop"):
+            self.toast(title, message, warning)
+        if local_enabled(self.preferences, "sound"):
+            self.beep(title, message, warning)
+        self.weixin.notify(title, message, screenshot)
+        if not self.preferences.value("smtp/enabled", False, type=bool):
+            return
+        try:
+            account = load_account(self.preferences)
+        except ValueError as error:
+            self.mail_done(False, str(error))
+            return
+        if account is None:
+            logger.error("SMTP 已开启但缺少邮箱配置")
+            self.mail_done(False, "SMTP 缺少邮箱配置")
+            return
+        # 在下一次启动清理截图之前取出本轮回执附件。
+        image = (screenshot or "") if self.preferences.value("smtp/attach", False, type=bool) else None
+        task = Delivery(account, compose(account, title, message, image))
+        task.signals.finished.connect(self.mail_done)
+        QThreadPool.globalInstance().start(task)
+
+    @Slot(bool, str)
+    def mail_done(self, success, message):
+        if not success:
+            self.opening_editor.status.setText(message)
+
+    def toast(self, title, message, warning=False):
+        icon = QSystemTrayIcon.MessageIcon
+        if QSystemTrayIcon.isSystemTrayAvailable() and QSystemTrayIcon.supportsMessages():
+            self.tray.show()
+            self.tray.showMessage(title, message, icon.Warning if warning else icon.Information)
+            return "已请求 Windows 显示通知。"
+        logger.warning("刷取通知：系统托盘或消息不可用")
+        return "系统托盘或消息不可用。"
+
+    def beep(self, title, message, warning=False):
+        # 防：Windows 音频服务不可用时保留窗口回执。
+        try:
+            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION if warning else winsound.MB_ICONASTERISK)
+        except RuntimeError as error:
+            logger.warning("刷取提示音失败：%s: %s", type(error).__name__, error)
+            return "提示音播放失败。"
+        return "已请求播放提示音。"
+
+    def poll_progress(self):
+        if self.progress_reply is not None:
+            return
+        request = QNetworkRequest(QUrl(f"http://127.0.0.1:{self.service_port}/status"))
+        request.setTransferTimeout(2500)
+        reply = self.network.post(request, b"{}")
+        self.progress_reply = reply
+        reply.finished.connect(self.read_progress)
+
+    def read_progress(self):
+        reply = self.progress_reply
+        self.progress_reply = None
+        reply.deleteLater()
+        # 防：停止服务会关闭状态接口，结束时只采用运行命令的最终回执。
+        if not self.progress_timer.isActive():
+            return
+        try:
+            if reply.error() != QNetworkReply.NetworkError.NoError:
+                raise OSError(reply.errorString())
+            data = json.loads(bytes(reply.readAll()))
+            if "opening_progress" in data:
+                self.update_statistics(data["opening_progress"])
+        except (ValueError, OSError) as error:
+            self.progress_timer.stop()
+            logger.warning("刷取统计实时刷新停止：%s: %s", type(error).__name__, error)
+
+    def update_statistics(self, batches, outcome=None):
+        editor = self.opening_editor
+        grouped = {}
+        for path, batch in zip(self.run_paths, batches):
+            if batch["attempts"]:
+                grouped[path] = opening_stats.merge(grouped.get(path), batch)
+        editor.live_stats = None
+        errors = []
+        current = opening_stats.signature(editor.plan)
+        for path, batch in grouped.items():
+            matches = ((path if path is not None else self.run_editor_path) == editor.path
+                       and batch["signature"] == current)
+            if outcome is None:
+                if matches:
+                    editor.live_stats = opening_stats.merge(editor.statistics, batch)
+                continue
+            last = {"time": datetime.now().isoformat(timespec="seconds"),
+                    "result": outcome if batch["attempts"] != batch["restarts"] else "重开",
+                    "summary": opening_stats.summary(batch)}
+            try:
+                if path is None:
+                    # 防：运行未保存的草稿时切换方案，不能把数据附到另一份草稿。
+                    if not matches:
+                        raise ValueError("未保存方案已切换")
+                    total = opening_stats.merge(editor.statistics, batch)
+                    total["last"] = last
+                    editor.dirty = True
+                    editor.draft_changed.emit()
+                else:
+                    plan = read_json(path)
+                    # 防：运行时另存或修改了策略，不能把旧版本统计写入新图。
+                    if opening_stats.signature(plan) != batch["signature"]:
+                        raise ValueError("运行期间方案已改变")
+                    total = opening_stats.merge(opening_stats.saved(plan), batch)
+                    total["last"] = last
+                    write_json(path, {**plan, "statistics": total})
+                if matches:
+                    editor.statistics = total
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+                logger.error("刷取统计保存失败 %s：%s: %s", path, type(error).__name__, error)
+                errors.append(f"{path or '草稿'}：{error}")
+        editor.show_counts()
+        attempts = sum(b["attempts"] for b in batches)
+        elapsed = sum(b["elapsed_ms"] for b in batches)
+        unknown = sum(b["unconfirmed_restarts"] for b in batches)
+        text = (f"本次 {attempts} 局 · 重开 {sum(b['restarts'] for b in batches)}"
+                f"（含未确认 {unknown}） · 耗时 {elapsed / 1000:.1f} 秒")
+        kept = sum(batch["kept"] for batch in batches)
+        self.remote.stats = f"{text}\n保留 {kept} 局 · 平均 {elapsed / 1000 / max(1, attempts):.1f} 秒/局"
+        editor.status.setText(text)
+        if errors:
+            text += "\n统计未保存：" + "；".join(errors)
+        return text
+
     def show_opening_editor(self):
         self.show()
         self.opening_editor.canvas.setFocus()
@@ -137,6 +309,8 @@ class Window(QMainWindow):
         if not self.opening_editor.discard():
             event.ignore()
             return
+        self.weixin.cancel_wait()
+        self.weixin.stop_remote()
         super().closeEvent(event)
 
     def rotate_openings(self):
@@ -175,7 +349,14 @@ class Window(QMainWindow):
             args = ["opening-run", files.item(0).text()]
             for index in range(1, files.count()):
                 args.extend(["--then", files.item(index).text()])
+            self.run_paths = [Path(files.item(i).text()).resolve() for i in range(files.count())]
             self.run_cli("opening-run", args)
+
+    def snapshot(self, plan):
+        content = json.dumps(plan, ensure_ascii=False)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".json", delete=False) as file:
+            self.opening_plan_path = Path(file.name)
+            file.write(content)
 
     def start_opening(self):
         if self.processes:
@@ -184,10 +365,7 @@ class Window(QMainWindow):
         # 防：画布草稿可能缺少条件、出口或有不可达节点。
         try:
             validate(self.opening_editor.plan, set(self.opening_editor.icons))
-            content = json.dumps(self.opening_editor.plan, ensure_ascii=False)
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".json", delete=False) as file:
-                self.opening_plan_path = Path(file.name)
-                file.write(content)
+            self.snapshot(self.opening_editor.plan)
         except (OSError, ValueError) as error:
             if self.opening_plan_path is not None:
                 self.opening_plan_path.unlink(missing_ok=True)
@@ -197,15 +375,26 @@ class Window(QMainWindow):
             return
         self.opening_start.setEnabled(False)
         self.settings.setEnabled(False)
+        editor = self.opening_editor
+        saved = editor.saved_plan
+        same = saved is not None and opening_stats.signature(saved) == opening_stats.signature(editor.plan)
+        self.run_paths = [editor.path if same else None]
+        self.run_editor_path = editor.path
+        self.run_name = editor.plan["name"]
         self.run_cli("opening-run", ["opening-run", str(self.opening_plan_path)])
 
     def run_cli(self, action, args):
+        if action == "stop":
+            self.progress_timer.stop()
         if action == "stop" and action in self.processes:
             return
         if action in GAME_ACTIONS:
             if self.processes:
                 QMessageBox.information(self, "操作进行中", "请等待当前操作完成后再试。")
                 return
+            if action == "opening-run":
+                self.remote.stats = ""
+                self.remote.started = milliseconds()
             self.pending_game_action = (action, args)
             action, args = "connect-game", ["connect-game"]
         self.launch_cli(action, args)
@@ -226,14 +415,31 @@ class Window(QMainWindow):
             process = self.processes.pop(action)
             logger.error("操作=%s 启动失败: %s", action, process.errorString())
             self.status.setText("启动失败")
+            remote = self.remote.owns(action)
+            self.notify_failure(action, process.errorString())
             self.release_controls(action)
-            QMessageBox.warning(self, "操作失败", process.errorString())
+            if not remote:
+                QMessageBox.warning(self, "操作失败", process.errorString())
             process.deleteLater()
+
+    def notify_failure(self, action, message, screenshot=None):
+        if action == "opening-run" or (action == "connect-game" and self.pending_game_action
+                                       and self.pending_game_action[0] == "opening-run"):
+            self.remote.outcome("刷取未完成", message)
+            self.notify("刷取未完成", message, True, screenshot)
+        elif action == "stop":
+            self.remote.stop_result("停止失败：" + message)
 
     def release_controls(self, action):
         if action == "connect-game" and self.pending_game_action is not None:
             action, _ = self.pending_game_action
             self.pending_game_action = None
+        if action == "opening-run":
+            self.progress_timer.stop()
+            if self.progress_reply is not None:
+                self.progress_reply.abort()
+            self.opening_editor.live_stats = None
+            self.opening_editor.show_counts()
         if action == "opening-run" and self.opening_plan_path is not None:
             self.opening_plan_path.unlink(missing_ok=True)
             self.opening_plan_path = None
@@ -255,6 +461,7 @@ class Window(QMainWindow):
         process = self.processes.get(action)
         if process is None or (self.sender() is not None and self.sender() is not process):
             return
+        remote = self.remote.owns(action)
         del self.processes[action]
         stdout = bytes(process.readAllStandardOutput()).decode("utf-8", errors="replace")
         stderr = bytes(process.readAllStandardError()).decode("utf-8", errors="replace")
@@ -269,27 +476,58 @@ class Window(QMainWindow):
                     raise ValueError("未确认游戏已连接")
                 if self.pending_game_action is not None:
                     pending, self.pending_game_action = self.pending_game_action, None
+                    if pending[0] == "opening-run" and result.get("port"):
+                        self.service_port = result["port"]
+                        self.progress_timer.start()
                     self.launch_cli(*pending)
                     return
         except ValueError as error:
             logger.error("操作=%s 回执无效: %s 退出码=%s stderr=%s", action, error, code, stderr)
+            self.notify_failure(action, f"{action} 回执无效，退出码 {code}")
             self.release_controls(action)
             self.status.setText("操作失败")
-            QMessageBox.warning(self, "操作失败", f"{action}: {type(error).__name__}，退出码 {code}\n{stderr}")
+            if not remote:
+                QMessageBox.warning(self, "操作失败", f"{action}: {type(error).__name__}，退出码 {code}\n{stderr}")
             return
+        message = result.get("message") or ("已完成" if result["result"] == "success" else result["result"])
+        stopped = action == "opening-run" and result.get("reason") == "stopping"
+        if action == "opening-run" and "statistics" in result:
+            outcome = "已停止" if stopped else "已保留" if result["result"] == "success" else "未完成"
+            batches = result["statistics"]
+            attempts = sum(batch["attempts"] for batch in batches)
+            if attempts and self.run_paths:
+                index = (attempts - 1) % len(self.run_paths)
+                path = self.run_paths[index]
+                name = path.stem if path else self.run_name
+                message = f"{name} · {message}"
+            message += "\n" + self.update_statistics(batches, outcome)
+        if result["result"] != "success" and not stopped:
+            self.notify_failure(action, message, result.get("screenshot"))
         self.release_controls(action)
+        if stopped:
+            self.remote.from_chat = False
+            self.status.setText("刷取已停止")
+            if not remote:
+                QMessageBox.information(self, "刷取已停止", message)
+            return
         if result["result"] != "success":
             logger.warning("操作=%s 结果=%s 原因=%s", action, result["result"], result.get("message", ""))
             self.status.setText("操作未完成")
-            QMessageBox.warning(self, "操作未完成", result.get("message", json.dumps(result, ensure_ascii=False)))
+            if not remote:
+                QMessageBox.warning(self, "操作未完成", message)
             return
         if action in {"opening-partner", "opening-affix", "opening-judge"}:
             self.status.setText("节点判断完成")
             QMessageBox.information(self, "节点判断", result["message"])
         elif action == "opening-run":
             self.status.setText("刷取完成")
-            QMessageBox.information(self, "刷取完成", result.get("message", "已完成"))
+            self.remote.outcome("刷取完成", message)
+            self.notify("刷取完成", message, screenshot=result.get("screenshot"))
+            if not remote:
+                QMessageBox.information(self, "刷取完成", message)
         else:
+            if action == "stop":
+                self.remote.stop_result("游戏服务已停止，微信远控仍可用。")
             self.status.setText("服务已停止" if result.get("status") == "stopped" else
                                 "服务未连接" if result.get("connected") is False else "服务已连接")
 
@@ -328,6 +566,7 @@ def main():
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(filename=LOG_DIR / "gui.log", encoding="utf-8", level=logging.WARNING,
                         format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    logging.getLogger("cw.gui.weixin").setLevel(logging.INFO)
     # 防：隐藏控制台后，提权失败和窗口初始化异常无法从终端查看。
     try:
         require_admin()
@@ -343,7 +582,10 @@ def main():
     except Exception:
         logger.exception("桌面界面启动失败")
         raise
-    return app.exec()
+    code = app.exec()
+    # 防：退出时长轮询或图片发送仍在收尾，Qt 销毁信号源后工作线程无法提交结果。
+    QThreadPool.globalInstance().waitForDone()
+    return code
 
 
 if __name__ == "__main__":

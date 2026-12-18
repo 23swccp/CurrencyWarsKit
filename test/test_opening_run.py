@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from flow.opening_run import run
 import service
@@ -230,7 +230,7 @@ class OpeningRunTests(unittest.TestCase):
         with patch("flow.opening_run.run", return_value={"result": "success"}) as execute:
             self.assertEqual(service.ROUTES["/opening-run"](session, {"plan": data})["result"], "success")
         self.assertEqual(session.run.call_args.args[0], "opening-run")
-        execute.assert_called_once_with(session, data)
+        execute.assert_called_once_with(session, data, ANY)
 
     def test_service_logs_unconfirmed_node(self):
         session = service.Session(1, "framepool")
@@ -240,6 +240,30 @@ class OpeningRunTests(unittest.TestCase):
         self.assertEqual(result["result"], "uncertain")
         self.assertIn("opening-run", logs.output[0])
         self.assertIn("词条未读全", logs.output[0])
+
+    def test_capture_error_keeps_partial_stats_and_logs(self):
+        session = service.Session(1, "framepool")
+        with patch("flow.opening_run.Navigator") as nav, self.assertLogs("cw", level="ERROR") as logs:
+            nav.return_value.opening_start_page.side_effect = OSError("截图中断")
+            result = service.opening_run(session, {"plan": plan()})
+        self.assertEqual(result["result"], "failed")
+        self.assertEqual(result["statistics"][0]["attempts"], 1)
+        self.assertNotIn("opening_progress", session.status())
+        self.assertIn("opening-run", logs.output[0])
+        self.assertIn("截图中断", logs.output[0])
+
+    def test_stop_retains_counts_without_observation(self):
+        session = service.Session(1, "framepool")
+        def interrupt():
+            session.stop()
+            return {"result": "success", "screen": "首领信息"}
+        with patch("flow.opening_run.Navigator") as nav, self.assertLogs("cw", level="WARNING"):
+            nav.return_value.opening_start_page.side_effect = interrupt
+            result = service.opening_run(session, {"plan": plan()})
+        self.assertEqual(result["reason"], "stopping")
+        self.assertEqual(result["statistics"][0]["nodes"]["start"]["exits"], {})
+        self.assertNotIn("screen", result)
+        self.assertNotIn("opening_progress", session.status())
 
     def test_affix_match_keeps_scene(self):
         session, nav = Mock(stopping=False), navigator(0)
@@ -284,7 +308,14 @@ class OpeningRunTests(unittest.TestCase):
         first, second = navigator("otherwise"), navigator(0)
         with patch("flow.opening_run.Navigator", side_effect=[first, second]), \
                 patch("flow.opening_run.withdraw", return_value={"result": "success"}) as withdraw:
-            result = run(session, plan())
+            snapshots = []
+            with patch("flow.opening_stats.monotonic_ns", side_effect=[i * 100000000 for i in range(8)]):
+                result = run(session, plan(), snapshots.append)
+        stats, = result["statistics"]
+        self.assertEqual((stats["attempts"], stats["restarts"], stats["kept"]), (2, 1, 1))
+        self.assertEqual(stats["nodes"]["judge"], {"visits": 2, "elapsed_ms": 200, "exits": {"0": 1, "otherwise": 1}})
+        self.assertEqual(stats["elapsed_ms"], 600)
+        self.assertEqual(snapshots[0][0]["attempts"], 1)
         self.assertEqual((result["decision"], result["attempt"]), ("keep", 2))
         withdraw.assert_called_once_with(session)
 
@@ -299,6 +330,7 @@ class OpeningRunTests(unittest.TestCase):
             result = run(session, plan())
         self.assertEqual((result["decision"], result["attempt"]), ("keep", 2))
         withdraw.assert_called_once_with(session)
+        self.assertEqual(result["statistics"][0]["unconfirmed_restarts"], 1)
         self.assertEqual(event.call_args_list[0].args[0], "opening_unconfirmed_restart")
         self.assertEqual(event.call_args_list[0].kwargs["reason"], "词条未读全")
 

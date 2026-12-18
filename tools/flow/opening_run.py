@@ -1,6 +1,7 @@
 """从首页执行节点式开局方案。"""
 
 import logging
+from copy import deepcopy
 from time import sleep
 
 from flow.auto_advance import run as advance
@@ -11,7 +12,9 @@ from flow.navigation import Navigator, observe_entry
 from flow.opening_live import judge
 from flow.logic_run import Observations
 from flow.opening_rules import shop_exit, exits, ADVANCE_TARGETS, normalize
+from flow.opening_stats import RunStats
 from flow.withdraw import withdraw
+from game import input as game_input
 import service_log
 
 
@@ -79,8 +82,20 @@ def shop_step(session, order, step):
     return {**scene, "branch": shop_exit(order, state["bought"])}
 
 
-def run(session, plan):
+def run(session, plan, publish=None):
     plans = plan if isinstance(plan, list) else [plan]
+    stats = RunStats(plans)
+    # 防：游戏截图或输入异常由服务统一记日志，交回中断前的统计。
+    try:
+        result = execute(session, plans, stats, publish)
+    except game_input.ERRORS:
+        if publish is not None:
+            publish(stats.finish({}))
+        raise
+    return {**result, "statistics": stats.finish(result)}
+
+
+def execute(session, plans, stats, publish):
     attempt = 0
     path = []
     while not session.stopping:
@@ -88,7 +103,8 @@ def run(session, plan):
         nodes = active["nodes"]
         start = next(key for key, node in nodes.items() if node["kind"] == "start")
         attempt += 1
-        path = [{"node": start, "exit": "next"}]
+        path = [{"node": start}]
+        stats.begin((attempt - 1) % len(plans), path[0])
         if len(plans) > 1:
             path[0]["plan"] = active["name"]
             service_log.event("opening_rotation", attempt=attempt, plan=active["name"])
@@ -115,6 +131,7 @@ def run(session, plan):
         failure = facts.boss(navigator)
         if failure is not None:
             return {**failure, "attempt": attempt, "path": path}
+        path[0]["exit"] = "next"
         node_id = nodes[start]["next"]
         forced_restart = False
 
@@ -152,6 +169,7 @@ def run(session, plan):
             kind = node["kind"]
             if not forced_restart:
                 path.append({"node": node_id})
+            stats.enter(None if forced_restart else path[-1])
             if kind == "branch":
                 step = path[-1]
                 scene, port = facts.decide(node, scene, step, environment, board, advance_to)
@@ -201,6 +219,9 @@ def run(session, plan):
                 outcome = withdraw(session)
                 if outcome["result"] != "success":
                     return {**outcome, "attempt": attempt, "path": path}
+                stats.restart()
+                if publish is not None:
+                    publish(deepcopy(stats.batches))
                 service_log.event("opening_restart", attempt=attempt, node=node_id, path=path)
                 break
             destinations = [target for _, target in exits(node)]

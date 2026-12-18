@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDial
                                QStyle, QToolButton, QVBoxLayout, QWidget)
 
 from affix_menu import AffixList
-from flow import logic
+from flow import logic, opening_stats
 from logic_editor import BLUE, settings, summary
 from flow.opening_rules import (ADVANCE_TARGETS, AFFIX_DIR, ENVIRONMENT_DIR, JUDGMENTS, LABELS, catalog, environment_catalog,
                                 SHOP_POLICIES, evaluate, exits, layers, read_json, shop_policy, validate)
@@ -283,13 +283,21 @@ def fallback_label(kind):
     return "未买够" if kind == "shop" else "其他情况"
 
 
+def canvas_font(size=10, weight=QFont.Weight.Normal):
+    font = QFont("Microsoft YaHei", size, weight)
+    # Windows 的小字号点阵字在非整数缩放下会丢笔画，改用灰度抗锯齿。
+    font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.NoSubpixelAntialias)
+    font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+    return font
+
+
 class AddCondition(QGraphicsSimpleTextItem):
     def __init__(self, card):
         super().__init__("＋ 设置购买目标" if card.kind == "shop" else "＋ 添加条件", card)
         self.card = card
         self.setPos(16, HEADER + 2)
         self.setBrush(QColor(SELECTED))
-        self.setFont(QFont("Microsoft YaHei", 10))
+        self.setFont(canvas_font())
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def mousePressEvent(self, event):
@@ -432,6 +440,12 @@ class Card(QGraphicsRectItem):
         self.kind, self.trace, self.pending = node["kind"], trace, pending
         self.drop_highlight = False
         self.ports = {}
+        self.rows = {}
+        self.badge = self.text("", 0, 12, ACTIVE)
+        if self.kind in logic.DATA and self.kind not in {"condition", "count"}:
+            self.badge.setY(46)
+        self.badge.setFont(canvas_font(9))
+        self.badge.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         self.setPos(*position)
         accent = {"keep": ACTIVE, "restart": "#f38a88"}.get(node["kind"], SELECTED)
         self.setFlags(QGraphicsItem.GraphicsItemFlag.ItemIsMovable |
@@ -453,26 +467,27 @@ class Card(QGraphicsRectItem):
         heading = LABELS[node["kind"]]
         if shop_policy(node):
             heading += " · " + SHOP_POLICIES[shop_policy(node)]
-        title = self.text(heading, 37, 12, color="#f0f2f7")
-        title.setFont(QFont("Microsoft YaHei", 12, QFont.Weight.DemiBold))
+        self.heading = self.text(heading, 37, 12, color="#f0f2f7")
+        self.heading.setFont(canvas_font(12, QFont.Weight.DemiBold))
+        self.caption = None
         if self.kind in logic.DATA:
             self.ports["value"] = Port(self, "value", height / 2, True)
             content = summary(node, editor.equipment_names)
             if self.kind != "condition":
                 content = (content + " · " if self.kind == "count" else "") + f"{len(node['inputs'])} 个输入"
-            item = self.text(QFontMetricsF(QFont("Microsoft YaHei", 10)).elidedText(
+            self.caption = self.text(QFontMetricsF(canvas_font()).elidedText(
                 content, Qt.TextElideMode.ElideRight, width - 38), 15, 46, BLUE)
-            item.setToolTip(escape(content))
+            self.caption.setToolTip(escape(content))
         if self.kind == "branch":
-            self.text("已接条件" if node["inputs"] else "待接条件", width - 100, 15, BLUE)
+            self.connection_label = self.text("已接条件" if node["inputs"] else "待接条件", width - 100, 15, BLUE)
         if node["kind"] in ("keep", "restart"):
-            self.text("保留当前现场" if node["kind"] == "keep" else "放弃本局并重新开始", 37, 40, color="#bac2cf")
+            self.caption = self.text("保留当前现场" if node["kind"] == "keep" else "放弃本局并重新开始", 37, 40, color="#bac2cf")
         if node["kind"] == "start":
-            self.text("开始刷取", 37, 40, color="#bac2cf")
+            self.caption = self.text("开始刷取", 37, 40, color="#bac2cf")
         if self.kind in ADVANCE_TARGETS:
-            self.text("到达备战后继续", 37, 40, color="#bac2cf")
+            self.caption = self.text("到达备战后继续", 37, 40, color="#bac2cf")
         if node["kind"] in JUDGMENTS and not node["branches"]:
-            AddCondition(self)
+            self.caption = AddCondition(self)
         for i, (port, target) in enumerate(exits(node)):
             if port == "next":
                 self.ports[port] = Port(self, port, height / 2, target is not None)
@@ -488,7 +503,7 @@ class Card(QGraphicsRectItem):
                     ConditionIcon(self, branch["mode"], label, y + 15)
                 x = 41 if icon else 15
                 text = branch["target"] if icon else label
-                displayed = QFontMetricsF(QFont("Microsoft YaHei", 10)).elidedText(
+                displayed = QFontMetricsF(canvas_font()).elidedText(
                     text, Qt.TextElideMode.ElideRight, width - x - (60 if target is None else 24))
                 item = self.text(displayed, x, y + 6)
                 if icon or displayed != text:
@@ -497,10 +512,77 @@ class Card(QGraphicsRectItem):
                 label = logic.PORTS.get(port, fallback_label(self.kind))
                 if port == "unknown" and target is None:
                     label += " · 默认重开"
-                self.text(label, 15, y + 6)
+                item = self.text(label, 15, y + 6)
+            self.rows[str(port)] = (item, item.text(), item.x())
             self.ports[port] = Port(self, port, y + 15, target is not None)
             if target is None:
                 AddNext(self, port, y + 15)
+
+    def show_counts(self, stats):
+        node = stats["nodes"].get(self.node_id) if stats else None
+        visits = node["visits"] if node else 0
+        counts = node["exits"] if node else {}
+        label = ""
+        if stats:
+            label = f"{visits} 次"
+            if self.kind in logic.DATA:
+                label = "  ".join(f"{name}{counts.get(port, 0)}" for port, name in
+                                  (("yes", "真"), ("no", "假"), ("unknown", "？")))
+            elif visits:
+                label += f" · {node['elapsed_ms'] / visits / 1000:.2f}s"
+        if self.kind == "branch":
+            self.connection_label.setVisible(not stats)
+        self.badge.setText(label)
+        self.badge.setToolTip(label)
+        for port, (item, original, x) in self.rows.items():
+            text = f"{counts.get(port, 0)} 次  ·  {original}" if stats else original
+            item.setText(QFontMetricsF(item.font()).elidedText(text, Qt.TextElideMode.ElideRight,
+                                                              self.rect().width() - x - 56) if stats else original)
+        details = [f"节点 {self.node_id}"]
+        if stats:
+            details.append(f"经过 {visits} 次")
+            if node and self.kind not in logic.DATA:
+                details.append(f"平均 {node['elapsed_ms'] / visits / 1000:.2f} 秒")
+            names = {"uncertain_restart": "未确认重开", "same_restart": "全出口重开",
+                     "restart": "直接重开", "next": "下一步", "otherwise": "其他", **logic.PORTS}
+            for port, count in counts.items():
+                name = names.get(port, f"分支 {int(port) + 1}" if port.isdigit() and len(port) < 8 else port)
+                details.append(f"{name}  {count} 次 · {count / visits:.1%}")
+        self.setToolTip("<br>".join(map(escape, details)))
+        self.scale_labels(self.editor.canvas.transform().m11())
+
+    def scale_labels(self, zoom):
+        # 总览时利用行内留白放大文字，节点边界和端口仍按原比例缩放。
+        def resize(item, limit, right):
+            bounds = item.boundingRect()
+            item.setTransformOriginPoint(0, bounds.height() / 2)
+            room = (right - item.x()) / max(1, bounds.width())
+            item.setScale(max(1, min(0.75 / zoom, limit, room)))
+
+        width = self.rect().width()
+        header_end = width - 14
+        caption_end = width - 16
+        if self.badge.text():
+            # 统计靠右对齐，给左侧标题或逻辑门说明留出原始宽度。
+            in_header = self.badge.y() < 37
+            left = self.heading if in_header else self.caption
+            available = width - 22 - left.x() - left.boundingRect().width()
+            bounds = self.badge.boundingRect()
+            self.badge.setTransformOriginPoint(0, bounds.height() / 2)
+            self.badge.setScale(min(max(1, 0.75 / zoom), 1.45, available / bounds.width()))
+            self.badge.setX(width - 12 - bounds.width() * self.badge.scale())
+            if in_header:
+                header_end = self.badge.x() - 10
+            else:
+                caption_end = self.badge.x() - 10
+        elif self.kind == "branch":
+            resize(self.connection_label, 1.3, width - 12)
+            header_end = self.connection_label.x() - 10
+        resize(self.heading, 1.25, header_end)
+        if self.caption is not None:
+            resize(self.caption, 1.3, caption_end)
+        for item, _, _ in self.rows.values():
+            resize(item, 1.68, width - 56)
 
     def paint(self, painter, option, widget=None):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -515,7 +597,7 @@ class Card(QGraphicsRectItem):
     def text(self, label, x, y, color="#e6e9ef", parent=None):
         item = QGraphicsSimpleTextItem(label, self if parent is None else parent)
         item.setBrush(QColor(color))
-        item.setFont(QFont("Microsoft YaHei", 10))
+        item.setFont(canvas_font())
         item.setPos(x, y)
         return item
 
@@ -550,7 +632,7 @@ class Canvas(QGraphicsView):
         self.panning = False
         self.suggestion_press = None
         self.minimum_scale = 0.15
-        self.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
         # Windows 下局部重绘会留下拖动卡片的旧边框。
         self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
@@ -1042,7 +1124,13 @@ class Editor(QMainWindow):
         self.fit()
 
     def load_plan(self, plan, path):
-        self.plan, self.path = plan, path
+        self.apply_plan(plan, path, opening_stats.saved(plan))
+
+    def apply_plan(self, plan, path, stats):
+        self.statistics = stats
+        self.live_stats = None
+        self.plan = {k: v for k, v in plan.items() if k != "statistics"}
+        self.path = path
         self.trace, self.pending = [], None
         self.name.setText(plan["name"])
         self.place_cards()
@@ -1111,6 +1199,17 @@ class Editor(QMainWindow):
         else:
             self.status.setText("方案完整")
 
+    def current_stats(self):
+        stats = self.live_stats or self.statistics
+        if stats and stats["signature"] == opening_stats.signature(self.plan):
+            return stats
+        return None
+
+    def show_counts(self):
+        stats = self.current_stats()
+        for card in self.cards.values():
+            card.show_counts(stats)
+
     def rebuild(self, selected=None):
         self.completions.clear()
         self.scene.blockSignals(True)
@@ -1120,6 +1219,7 @@ class Editor(QMainWindow):
         steps = {step["node"]: step for step in self.trace}
         self.cards = {node_id: Card(self, node_id, node, node["position"], node_id in steps, node_id == self.pending)
                       for node_id, node in self.nodes.items()}
+        self.show_counts()
         for card in self.cards.values():
             self.scene.addItem(card)
         self.edges = {}
@@ -1209,7 +1309,10 @@ class Editor(QMainWindow):
         self.update_zoom_label()
 
     def update_zoom_label(self):
-        self.zoom_label.setText(f"{self.canvas.transform().m11():.0%}")
+        zoom = self.canvas.transform().m11()
+        self.zoom_label.setText(f"{zoom:.0%}")
+        for card in self.cards.values():
+            card.scale_labels(zoom)
 
     def expand_canvas(self):
         bounds = self.scene.itemsBoundingRect().adjusted(-32, -32, 32, 32)
@@ -1926,6 +2029,7 @@ class Editor(QMainWindow):
         try:
             plan = read_json(path)
             validate(plan, self.icons, ready=False)
+            stats = opening_stats.saved(plan)
         except (OSError, ValueError) as error:
             self.report_error(f"打开方案 {path.name}", error)
             return
@@ -1935,7 +2039,8 @@ class Editor(QMainWindow):
         # 防：重开当前文件时，保存提示可能已把新内容写回同一路径。
         if unsaved and path == self.path and not self.dirty:
             plan = deepcopy(self.saved_plan)
-        self.load_plan(plan, path)
+            stats = self.statistics
+        self.apply_plan(plan, path, stats)
 
     def save(self, *, save_as=False):
         self.record_change()
@@ -1961,7 +2066,11 @@ class Editor(QMainWindow):
                             return False
                 else:
                     path = target
-            write_json(path, self.plan)
+            stats = self.statistics
+            if stats and stats["signature"] != opening_stats.signature(self.plan):
+                stats = None
+            write_json(path, {**self.plan, "statistics": stats} if stats else self.plan)
+            self.statistics = stats
         except (OSError, ValueError) as error:
             self.report_error("保存方案", error)
             return False

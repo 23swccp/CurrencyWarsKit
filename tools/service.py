@@ -97,6 +97,9 @@ class Session:
         self.condition = threading.Condition(self.metadata_lock)
         self.foreground_waiters = 0
         self.stopping = False
+        self.opening_progress = None
+        self.opening_screenshot = None
+        self.port = None
         self.operation = None
         # 备战入场是否自动合成装备；刷开局到目标节点即放弃，由刷局入口临时关闭。
         self.synthesize_equipment = True
@@ -164,6 +167,11 @@ class Session:
                 },
                 "battle_result_available": self.battle is not None and self.battle.receipt() is not None,
             }
+            result["port"] = self.port
+            if self.opening_screenshot is not None:
+                result["opening_screenshot"] = self.opening_screenshot
+            if self.opening_progress is not None:
+                result["opening_progress"] = self.opening_progress
             if self.battle is not None:
                 result["screen"] = self.battle.current()["screen"]
             if self.collector is not None:
@@ -197,16 +205,22 @@ class Session:
                     self.error = str(error)
                 outcome = "uncertain" if isinstance(error, game_input.InputUncertain) else "failed"
                 service_log.operation(name, {"result": outcome}, hwnd=self.hwnd, error=error)
+                if name == "opening-run" and self.opening_progress is not None:
+                    return {"result": outcome, "message": str(error), "statistics": self.opening_progress}
                 raise
             with self.metadata_lock:
                 if self.stopping:
                     result = {"result": "failed", "reason": "stopping", "message": "服务正在停止，未发布新观察"}
+                    if "statistics" in data:
+                        result["statistics"] = data["statistics"]
                 else:
                     result = {"result": "success", **data}
             service_log.operation(name, result, hwnd=self.hwnd)
             return result
         finally:
             with self.condition:
+                self.opening_progress = None
+                self.opening_screenshot = None
                 self.operation = None
                 self.operation_lock.release()
                 self.condition.notify_all()
@@ -556,6 +570,8 @@ class Session:
         path = RUNTIME / "screenshots" / f"{self.screenshot_count + 1}.png"
         Image.fromarray(image[:, :, ::-1]).save(path, format="PNG")
         self.screenshot_count += 1
+        if self.operation == "opening-run":
+            self.opening_screenshot = str(path)
         self.image_size = (image.shape[1], image.shape[0])
         return {"hwnd": self.hwnd, "title": self.title, "method": self.method,
                 "screenshot": str(path.resolve()), "width": image.shape[1], "height": image.shape[0]}
@@ -582,7 +598,12 @@ def native_reroll(session, data):
 
 def opening_run(session, data):
     from flow.opening_run import run
-    return session.run("opening-run", lambda: run(session, data["plan"]))
+
+    def publish(batches):
+        with session.metadata_lock:
+            session.opening_progress = batches
+
+    return session.run("opening-run", lambda: run(session, data["plan"], publish))
 
 
 def navigate(session, data):
@@ -912,6 +933,7 @@ def serve(args):
             try:
                 server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
                 server.session = session
+                session.port = server.server_port
                 session.operation = "connect"
                 write_json(INFO, {"port": server.server_port, "pid": os.getpid()})
                 thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1})

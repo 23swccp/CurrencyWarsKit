@@ -111,6 +111,8 @@ class LogicTests(unittest.TestCase):
         calls = [c.kwargs["plan"] for c in event.call_args_list if c.args[0] == "opening_rotation"]
         self.assertEqual(calls, ["甲", "乙", "甲"])
         self.assertEqual(result["attempt"], 3)
+        self.assertEqual([(s["attempts"], s["restarts"], s["kept"]) for s in result["statistics"]],
+                         [(2, 1, 1), (1, 1, 0)])
         self.assertEqual(withdraw.call_count, 2)
 
     def test_rotation_cli_loads_all_files_before_sending_request(self):
