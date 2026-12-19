@@ -46,6 +46,37 @@ class WithdrawTests(unittest.TestCase):
         session.save_image = Mock(return_value={"screenshot": "saved.png"})
         return session
 
+    def test_restart_closes_late_shop_before_quit(self):
+        session = self.session(shop="open")
+        session.shop = Mock(return_value=dict(result="success", screen="备战", shop="closed"))
+        with patch("flow.withdraw.tasker_for"), patch("flow.withdraw.run", return_value=dict(succeeded=True, nodes=[])):
+            result = withdraw.withdraw(session, close_shop=True)
+        session.shop.assert_called_once_with("closed")
+        self.assertEqual(result["screen"], "货币战争首页")
+
+    def test_stop_during_close_prevents_quit(self):
+        session = self.session(shop="open")
+
+        def close(target):
+            session.stopping = True
+            return dict(result="success", screen="备战", shop=target)
+
+        session.shop = close
+        with patch("flow.withdraw.tasker_for") as create:
+            result = withdraw.withdraw(session, close_shop=True)
+        create.assert_not_called()
+        self.assertEqual(result["message"], "服务正在停止")
+
+    def test_restart_close_failure_does_not_quit(self):
+        session = self.session(shop="open")
+        session.shop = Mock(return_value=dict(result="uncertain", message="收店待确认"))
+        with patch("flow.withdraw.tasker_for") as create, self.assertLogs("cw", level="WARNING") as logs:
+            result = session.run("opening-run", lambda: withdraw.withdraw(session, close_shop=True))
+        create.assert_not_called()
+        self.assertEqual(result["result"], "uncertain")
+        self.assertIn("收店待确认", logs.output[0])
+        self.assertIn("opening-run", logs.output[0])
+
     def test_wrong_page_stops_without_starting_pipeline(self):
         session = self.session("投资环境")
         with patch("flow.withdraw.tasker_for") as create:

@@ -210,13 +210,13 @@ def execute(session, plans, stats, publish):
                     scene = resolve(session, scene, stop_at_entry=False)
                 if scene["result"] == "failed":
                     return {**scene, "attempt": attempt, "path": path}
-                if scene["result"] != "success" or scene["screen"] != "备战" or scene["shop"] != "closed":
+                if scene["result"] != "success" or scene["screen"] != "备战":
                     return {**scene, "result": "uncertain", "attempt": attempt, "path": path,
                             "message": "重开前未确认备战界面"}
                 # 防：读取重开界面期间停止服务，不再放弃对局。
                 if session.stopping:
                     return {"result": "failed", "message": "服务正在停止", "attempt": attempt, "path": path}
-                outcome = withdraw(session)
+                outcome = withdraw(session, close_shop=True)
                 if outcome["result"] != "success":
                     return {**outcome, "attempt": attempt, "path": path}
                 stats.restart()

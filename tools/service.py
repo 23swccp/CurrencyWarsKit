@@ -136,7 +136,7 @@ class Session:
         }
         mouse, keyboard = {
             "foreground": (MaaWin32InputMethodEnum.Seize, MaaWin32InputMethodEnum.Seize),
-            "background": (MaaWin32InputMethodEnum.SendMessageWithCursorPos, MaaWin32InputMethodEnum.PostMessage),
+            "background": (MaaWin32InputMethodEnum.SendMessage, MaaWin32InputMethodEnum.PostMessage),
         }[self.input_mode]
         controller = Win32Controller(
             self.hwnd, methods[self.method],
@@ -147,6 +147,13 @@ class Session:
             raise RuntimeError(f"连接窗口 {self.hwnd} 失败")
         if not controller.set_screenshot_use_raw_size(True):
             raise RuntimeError("无法设置原始截图尺寸")
+        if self.input_mode == "background":
+            from game.background import BackgroundController
+
+            controller = BackgroundController(controller, self.hwnd, lambda: self.stopping)
+            # 防：外层 Maa 控制器也须使用原始截图坐标，否则 Pipeline 点击会偏移。
+            if not controller.post_connection().wait().succeeded or not controller.set_screenshot_use_raw_size(True):
+                raise RuntimeError("后台输入控制器初始化失败")
         with self.metadata_lock:
             self.controller = controller
 

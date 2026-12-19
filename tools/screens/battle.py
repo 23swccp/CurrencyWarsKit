@@ -63,7 +63,7 @@ class Battle(Recognition):
         self.started_at = None
         self.ended_at = None
         self.check_after = None
-        for name in ("intro", "flag", "continue"):
+        for name in ("intro", "flag", "continue", "ending"):
             with Image.open(ASSETS / "battle" / f"{name}.png") as image:
                 self.resource.override_image(f"{name}.png", np.asarray(image.convert("RGB"))[:, :, ::-1].copy())
         with Image.open(ASSETS / "settlement" / "settlement_continue.png") as image:
@@ -182,6 +182,10 @@ class Battle(Recognition):
         anchors["intro"] = round(intro, 3)
         if intro >= MIN_SCORE:
             return {"result": "success", "screen": "战斗", "anchors": anchors}
+        # 防：1-1 快速结束时，入场轮询可能只拍到结束战斗标题。
+        ending = self.score(image, "ending.png", (820, 130, 280, 85))
+        if ending >= MIN_SCORE:
+            return {"result": "success", "screen": "战斗", "anchors": {"ending": round(ending, 3)}}
         return {"result": "uncertain", "screen": "未知", "anchors": anchors}
 
     def current(self):

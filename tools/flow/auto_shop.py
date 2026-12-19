@@ -2,6 +2,7 @@
 
 import service_log
 from flow.opening_rules import normalize
+from screens.trail_shop import SCREEN as TRAIL_SHOP, TrailShop
 
 
 def bench_space(scene):
@@ -45,6 +46,14 @@ def run(session, plan=None):
     if session.stopping:
         return {"result": "failed", "message": "服务正在停止"}
     scene = session.observe()
+    # 防：上阵触发羁绊后，开拓商店可能延迟到购买阶段才出现。
+    if scene["result"] == "success" and scene["screen"] == TRAIL_SHOP:
+        if session.stopping:
+            return {"result": "failed", "message": "服务正在停止"}
+        closed = TrailShop(session).run("close")
+        if closed["result"] != "success":
+            return closed
+        scene = session.observe()
     if plan is None or plan["bought"] >= plan["quantity"]:
         return scene
     if scene["result"] != "success":

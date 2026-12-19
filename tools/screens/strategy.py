@@ -63,7 +63,7 @@ class Strategy(Recognition):
         for index, x in enumerate(LEFTS, 1):
             name = self.text(image, (x + 30, 468, 360, 45))
             text = self.text(image, (x + 30, 518, 380, 260))
-            count = self.text(image, (x + 165, 830, 175, 55))
+            count = self.text(image, (x + 140, 830, 170, 55))
             match = re.fullmatch(r"刷新次数(\d+)", re.sub(r"\s+", "", count))
             option = {"slot": f"option_{index}", "name": name, "text": text,
                       "refreshes_left": int(match[1]) if match else None}

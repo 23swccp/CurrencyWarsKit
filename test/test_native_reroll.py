@@ -198,7 +198,7 @@ class NativeRerollTests(unittest.TestCase):
                 patch("flow.native_reroll.withdraw", return_value={"result": "success"}) as withdraw:
             result = service.native_reroll(session, options())
         self.assertEqual((result["result"], result["attempt"]), ("success", 2))
-        withdraw.assert_called_once_with(session)
+        withdraw.assert_called_once_with(session, close_shop=True)
 
     def test_supply_is_resolved_before_checking_next_board(self):
         session, nav = self.session(), navigator()
@@ -239,7 +239,7 @@ class NativeRerollTests(unittest.TestCase):
                 patch("flow.native_reroll.withdraw", return_value={"result": "success"}) as withdraw:
             result = service.native_reroll(session, options(node="2-6", minimum=60))
         self.assertEqual((result["result"], result["attempt"]), ("success", 2))
-        withdraw.assert_called_once_with(session)
+        withdraw.assert_called_once_with(session, close_shop=True)
 
     def test_complete_missing_requirement_reaches_attempt_limit(self):
         session, nav = self.session(), navigator()
@@ -285,7 +285,7 @@ class NativeRerollTests(unittest.TestCase):
             result = service.native_reroll(session, options(environment="蓝海"))
         self.assertEqual((result["result"], result["attempt"]), ("success", 2))
         self.assertEqual(first.run.call_args_list[-1], call(option=1))
-        withdraw.assert_called_once_with(session)
+        withdraw.assert_called_once_with(session, close_shop=True)
 
     def test_unmatched_environment_at_limit_does_not_select(self):
         session, nav = self.session(), navigator()

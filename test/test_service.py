@@ -30,7 +30,7 @@ class SessionTests(unittest.TestCase):
         from maa.define import MaaWin32InputMethodEnum as Input, MaaWin32ScreencapMethodEnum as Capture
 
         for mode, mouse, keyboard in (("foreground", Input.Seize, Input.Seize),
-                                      ("background", Input.SendMessageWithCursorPos, Input.PostMessage)):
+                                      ("background", Input.SendMessage, Input.PostMessage)):
             with self.subTest(mode=mode), patch("service.init_maa"), \
                     patch("service.windows", return_value={"windows": [{"hwnd": 1, "title": "测试"}]}), \
                     patch("maa.controller.Win32Controller") as controller:
@@ -38,6 +38,12 @@ class SessionTests(unittest.TestCase):
                 session.connect()
                 controller.assert_called_once_with(1, Capture.FramePool, mouse_method=mouse, keyboard_method=keyboard)
                 self.assertEqual(session.status()["input_mode"], mode)
+                if mode == "background":
+                    from game.background import BackgroundController
+                    self.assertIsInstance(session.controller, BackgroundController)
+                    self.assertIs(session.controller.window, controller.return_value)
+                else:
+                    self.assertIs(session.controller, controller.return_value)
 
     def test_start_passes_input_mode_to_service_process(self):
         with TemporaryDirectory() as directory, patch.object(service, "DIRECTORY", Path(directory)):

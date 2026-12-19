@@ -165,6 +165,6 @@ def reroll(session, options):
         # 防：用户在记录重开原因期间停止服务，不再放弃本局。
         if session.stopping:
             return {"result": "failed", "attempt": attempt, "message": "服务正在停止"}
-        outcome = withdraw(session)
+        outcome = withdraw(session, close_shop=True)
         if outcome["result"] != "success":
             return {**outcome, "attempt": attempt}

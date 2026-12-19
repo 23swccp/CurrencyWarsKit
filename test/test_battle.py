@@ -45,8 +45,8 @@ class BattleReaderTests(unittest.TestCase):
         self.assertEqual(settlement_details(self.image, preparation),
                          {"outcome": "unknown", "title": "挑战结束", "health": 1})
 
-    def test_flag_or_intro_confirms_entry(self):
-        for marker in ("flag", "intro"):
+    def test_flag_intro_or_ending_confirms_entry(self):
+        for marker in ("flag", "intro", "ending"):
             with self.subTest(marker=marker):
                 self.scores(**{marker: 0.9})
                 result = self.reader.recognize(self.image)
@@ -59,7 +59,7 @@ class BattleReaderTests(unittest.TestCase):
         self.assertEqual(self.reader.recognize(self.image)["result"], "uncertain")
 
     def test_continue_button_takes_priority_at_entry(self):
-        self.scores(**{"continue": 0.9, "flag": 1, "intro": 1})
+        self.scores(**{"continue": 0.9, "flag": 1, "intro": 1, "ending": 1})
         result = self.reader.recognize(self.image)
         self.assertEqual(result["screen"], "本场结算")
         self.assertEqual(self.reader.score.call_count, 1)

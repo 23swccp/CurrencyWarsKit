@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 from flow.auto_shop import refresh_gap, refresh_usable, run
 
@@ -20,6 +20,19 @@ def plan():
 
 
 class AutoShopTests(unittest.TestCase):
+    def test_buy_after_late_trail_shop(self):
+        session = Mock(stopping=False)
+        session.observe.side_effect = [dict(result="success", screen="开拓商店"), board(), board()]
+        session.shop.side_effect = [market("白露"), board()]
+        session.buy_character.return_value = dict(result="success", evidence={})
+        state = plan()
+        with patch("flow.auto_shop.TrailShop") as panel:
+            panel.return_value.run.return_value = board()
+            self.assertEqual(run(session, state)["result"], "success")
+        panel.return_value.run.assert_called_once_with("close")
+        session.buy_character.assert_called_once_with("shop_1", "白露")
+        self.assertEqual(state["bought"], 1)
+
     def test_auto_opened_shelf_checked_even_at_refresh_limit(self):
         session = Mock(stopping=False)
         session.observe.side_effect = [market(), board(), board()]

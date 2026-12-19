@@ -16,6 +16,27 @@ class AutoRoundTests(unittest.TestCase):
         session.start_battle = Mock(return_value={"result": "success", "screen": "战斗"})
         return session
 
+    def test_late_trail_shop_closes_before_second_lineup(self):
+        session = self.session()
+        session.observe = Mock(side_effect=[dict(result="success", screen="开拓商店"), board()])
+        with patch("flow.auto_round.armament", return_value=board()), patch("flow.auto_round.fill", return_value=board()), \
+                patch("flow.auto_shop.TrailShop") as panel:
+            panel.return_value.run.return_value = board()
+            result = service.auto_round(session, {})
+        panel.return_value.run.assert_called_once_with("close")
+        self.assertEqual(result["screen"], "战斗")
+
+    def test_late_trail_shop_failure_is_logged(self):
+        session = self.session()
+        session.observe = Mock(return_value=dict(result="success", screen="开拓商店"))
+        with patch("flow.auto_round.armament", return_value=board()), patch("flow.auto_round.fill", return_value=board()), \
+                patch("flow.auto_shop.TrailShop") as panel, self.assertLogs("cw", level="WARNING") as logs:
+            panel.return_value.run.return_value = dict(result="uncertain", message="关闭开拓商店结果待确认")
+            result = service.auto_round(session, {})
+        self.assertEqual(result["result"], "uncertain")
+        session.start_battle.assert_not_called()
+        self.assertIn("关闭开拓商店结果待确认", logs.output[0])
+
     def test_success_runs_all_stages_before_battle(self):
         session = self.session()
         with patch("flow.auto_round.armament", return_value=board()), patch("flow.auto_round.fill", return_value=board()) as fill, \

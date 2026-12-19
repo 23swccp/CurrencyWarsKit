@@ -317,7 +317,7 @@ class OpeningRunTests(unittest.TestCase):
         self.assertEqual(stats["elapsed_ms"], 600)
         self.assertEqual(snapshots[0][0]["attempts"], 1)
         self.assertEqual((result["decision"], result["attempt"]), ("keep", 2))
-        withdraw.assert_called_once_with(session)
+        withdraw.assert_called_once_with(session, close_shop=True)
 
     def test_unconfirmed_affix_restarts_then_keeps(self):
         session = Mock(stopping=False)
@@ -329,7 +329,7 @@ class OpeningRunTests(unittest.TestCase):
                 patch("flow.opening_run.service_log.event") as event:
             result = run(session, plan())
         self.assertEqual((result["decision"], result["attempt"]), ("keep", 2))
-        withdraw.assert_called_once_with(session)
+        withdraw.assert_called_once_with(session, close_shop=True)
         self.assertEqual(result["statistics"][0]["unconfirmed_restarts"], 1)
         self.assertEqual(event.call_args_list[0].args[0], "opening_unconfirmed_restart")
         self.assertEqual(event.call_args_list[0].kwargs["reason"], "词条未读全")
@@ -340,7 +340,7 @@ class OpeningRunTests(unittest.TestCase):
         data = plan()
         data["nodes"]["judge"]["branches"][0]["next"] = "restart2"
         data["nodes"]["restart2"] = {"kind": "restart"}
-        def stop_after_withdraw(_session):
+        def stop_after_withdraw(_session, *, close_shop):
             session.stopping = True
             return {"result": "success"}
         with patch("flow.opening_run.Navigator", return_value=nav), \

@@ -51,9 +51,19 @@ def tasker_for(controller):
     return tasker
 
 
-def withdraw(session):
+def withdraw(session, *, close_shop=False):
     image = session.preparation_frame()
     scene = session.preparation_scene(image)
+    # 防：到达 1-3 后商店可能在交接期间自动展开，重开只收店一次。
+    if close_shop and scene["screen"] == "备战" and scene["shop"] == "open":
+        if session.stopping:
+            return {"result": "failed", "message": "服务正在停止"}
+        scene = session.shop("closed")
+        if scene["result"] != "success":
+            return scene
+    # 防：收店或复核现场期间收到停止请求，不再发起放弃。
+    if close_shop and session.stopping:
+        return {"result": "failed", "message": "服务正在停止"}
     # 防：其他页面可能有相似的返回图标，不能从那里放弃对局。
     board = scene["screen"] == "备战" or (scene["screen"] == "幕后茶歇" and scene["stage"] == "entry")
     if not board or scene["shop"] != "closed":

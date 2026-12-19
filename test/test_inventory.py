@@ -30,6 +30,10 @@ class InventoryTests(unittest.TestCase):
     def setUpClass(cls):
         cls.reader = Inventory()
 
+    def test_manual_after_synthesis_is_not_privilege(self):
+        item = self.reader.read(sample("manual"))["bag_r1_c1"]
+        self.assertEqual(item["id"], "battlefield_evolution_manual")
+
     def test_six_items_keep_duplicate_objects_in_separate_slots(self):
         result = self.reader.read(sample())
         self.assertEqual(list(result), [f"bag_r{i}_c1" for i in range(1, 7)])

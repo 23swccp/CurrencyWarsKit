@@ -39,6 +39,13 @@ class StrategyReaderTests(unittest.TestCase):
         self.assertEqual([o["name"] for o in result["options"]], ["策略甲", "策略乙", "策略丙"])
         self.assertTrue(all(c.args[0] is self.image for c in self.reader.text.call_args_list))
 
+    def test_shifted_refresh_counts(self):
+        reader = Strategy(None)
+        with Image.open(Path(__file__).parent / "fixtures/strategy/shifted-counts.png") as strip:
+            self.image[830:885, 250:1660] = np.asarray(strip.convert("RGB"))[:, :, ::-1]
+        options = reader.read(self.image)["options"]
+        self.assertEqual([item["refreshes_left"] for item in options], [1, 1, 1])
+
     def test_live_strategy_before_and_after_selection(self):
         preparation = Preparation()
         self.addCleanup(preparation.close)
